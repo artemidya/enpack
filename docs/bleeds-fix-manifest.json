@@ -1,0 +1,37 @@
+{
+  "target": "CorelDRAW Technical Suite 27.2 x64",
+  "label": "Duplicate ABI + BPP-correct pixel copy (test, not production certification)",
+  "runtime_coreldraw_tested": false,
+  "new_native_windows_tested": false,
+  "changes": [
+    "Pass Duplicate OffsetX/OffsetY doubles in XMM1/XMM2",
+    "Byte-accurate GetImageData/SetImageData for BPP 1/2/3/4 (old dword RMW faulted)"
+  ],
+  "baseline_sha256": "1b9a93b288b0167f086a636dbc8c9dfab149c7d735cfa468912e3176ee4f82d2",
+  "binary_sha256": "3159be9f1b3fef7de9d9bc917b5218bd973171e898e8a84fcf4f6523fff1a0c9",
+  "toolchain": "FASM 1.73.35, pinned bootstrap-fasm.sh, -m 131072",
+  "checks": {
+    "duplicate_abi_seeds": 4,
+    "startup_emulated_scenarios": 7,
+    "image_io_bpp_tested": [
+      1,
+      2,
+      3,
+      4
+    ]
+  },
+  "sha256": {
+    "Addons/Bleedsx64.cpg": "3159be9f1b3fef7de9d9bc917b5218bd973171e898e8a84fcf4f6523fff1a0c9",
+    "README-RU.md": "3603c42629d4c76cd006fcd0949d43570ec429b7b52d037a08adfc41303ba5b1",
+    "LICENSE": "6b0382b16279f26ff69014300541967a356a666eb0b91b422f6862f6b7dad17e",
+    "tests/bleeds-duplicate-abi-test.json": "25eaad00edeaf7233deaee0acf1fab11927a4903d55721263f0fa927068bf49c",
+    "tests/startup-tests.txt": "a70adfe796a734b44e1327a8d90ba6d8e674d23357e1e43fefe2d71647b75979",
+    "tests/probe_new-addrs.json": "d0021bd783c405e700f7a77886ba973abe389ac8faafeea53c6c52ecde370156",
+    "tests/probe-addrs.json": "ffe94b38ba1e69c08e945ea38f5c0135acf98fe6c1a14ce22e806429f281cbf2",
+    "sources/bleeds/Resources.inc": "9cefd5df9544a47fdfa5a206950dd87cbeb017df6e83a5bb80579b2778b65efd",
+    "sources/bleeds/icon.ico": "efbfdd9197c193aed6f2346530fa34ce247ff6d35c0f3421a2f1516e276cf4a1",
+    "sources/bleeds/x64/CorelDraw.inc": "4d356fb0bdd7814a46ce26a87f78dc8a5ed9d1e632134f1a4010c670e2085128",
+    "sources/bleeds/x64/Lifecycle27.inc": "8143dfaf0cb89a5006e0a1afa94fcf8ba5a8c7be3afc799aa040f34a1d0c5bbb",
+    "sources/bleeds/x64/Bleedsx64.asm": "433dfa0ea47eedd95234781eed13165dacb8d13c17e7d38f4589f136713c0407"
+  }
+}

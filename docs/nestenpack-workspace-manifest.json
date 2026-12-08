@@ -1,0 +1,9 @@
+{
+  "source": "New_export-DirectEnpack-SmartDepart-Bleeds.cdws",
+  "output": "New_export-DirectEnpack-SmartDepart-Bleeds-NestEnpack.cdws",
+  "source_sha256": "02c77de464013cdcb5fc3f3f632c673afe83b9723d3fca3285e0963448197e29",
+  "output_sha256": "6560075a34ec7575fbe1ef5c622d81488c8d0155c0619da24afd0a262a7e272a",
+  "added_icon": "content/icons/2f884719-fb6f-50d3-8cb8-5c98ab42a5c3.ico",
+  "button_id": "fbe4ee41-d732-5c8e-b0c8-b873c6ce4b7e",
+  "toolbar_id": "c2b44f69-6dec-444e-a37e-5dbf7ff43dae"
+}

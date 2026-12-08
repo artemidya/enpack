@@ -1,0 +1,35 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rustc --version)",
+      "Bash(echo \"rustc: $\\(rustc --version || echo MISSING\\)\")",
+      "Bash(cargo --version)",
+      "Bash(echo \"cargo: $\\(cargo --version || echo MISSING\\)\")",
+      "Bash(bun --version)",
+      "Bash(cargo build *)",
+      "Bash(export PATH=\"$HOME/.cargo/bin:$PATH\")",
+      "Bash(wasm-bindgen --version)",
+      "Bash(wasm-bindgen --target no-modules --no-typescript --out-dir frontend/nfp --out-name nfp crates/nfp/target/wasm32-unknown-unknown/release/nfp.wasm)",
+      "Bash(wasm-bindgen --target nodejs --no-typescript --out-dir /tmp/nfptest --out-name nfp crates/nfp/target/wasm32-unknown-unknown/release/nfp.wasm)",
+      "Bash(node -e ' *)",
+      "Bash(cargo check *)",
+      "Bash(sudo -n true)",
+      "Bash(dpkg -l)",
+      "Bash(apt-cache policy *)",
+      "Bash(node --check frontend/electron-shim.js)",
+      "Bash(node --check frontend/nfp/nfp.js)",
+      "Bash(node -e 'JSON.parse\\(require\\('\\\\''fs'\\\\''\\).readFileSync\\('\\\\''__TRACKED_VAR__'\\\\'','\\\\''utf8'\\\\''\\)\\)')",
+      "Bash(sed -n '620,660p' main/background.js)",
+      "Bash(sed -n '850,935p' main/background.js)",
+      "Bash(cargo test *)",
+      "Bash(node -e \"let fs=require\\('fs'\\); let g=fs.readFileSync\\('.gitignore','utf8'\\); g=g.replace\\('crates/nfp/target','crates/nest/target'\\); fs.writeFileSync\\('.gitignore',g\\); console.log\\('gitignore: '+\\(g.includes\\('crates/nest/target'\\)?'updated':'unchanged'\\)\\)\")",
+      "Bash(sed -n '188,215p' main/svgparser.js)",
+      "Bash(sed -n '825,865p' main/deepnest.js)",
+      "Bash(node --check frontend/svgparser.js)",
+      "Bash(node -e \"JSON.parse\\(require\\('fs'\\).readFileSync\\('src-tauri/tauri.conf.json','utf8'\\)\\)\")",
+      "Bash(node --check frontend/deepnest.js)",
+      "Bash(node --check frontend/index.html)",
+      "Bash(node --check /mnt/d/Projects/opennest-rs/frontend/deepnest.js)"
+    ]
+  }
+}

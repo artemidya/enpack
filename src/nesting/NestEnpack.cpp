@@ -122,6 +122,7 @@ struct TConfig {
     if(population < Limits::popMin || population > Limits::popMax) {err=L"Популяция 10–100"; return false;}
     if(!allowRotate[0] && !allowRotate[1] && !allowRotate[2] && !allowRotate[3]) {err=L"Выберите хотя бы один угол поворота"; return false;}
     if(sheetW <= 2*border + 10 || sheetH <= 2*border + 10) {err=L"Лист слишком мал для отступа"; return false;}
+    // Для фигурного: даже если лист < деталей — не вылетаем, просто часть не поместится (как в DirectEnpack — останется справа)
     return true;
   }
 };
@@ -132,6 +133,8 @@ IDispatch* g_app=nullptr;
 LONG g_cookie=0;
 bool g_advised=false;
 int g_enabled=0;
+PointD g_origin{0,0}; // как в DirectEnpack: Origin = Selection.GetPosition
+constexpr double UNPACKED_OFFSET = 50.0; // мм вправо для неразмещённых, как в DirectEnpack Width+UNPACKED_OFFSET
 
 bool IsPointInSheet(const Point64& pt, const TConfig& cfg){
   double x = pt.x/1000.0, y = pt.y/1000.0;
@@ -386,6 +389,13 @@ bool ExtractPolygonsFromSelection(IDispatch* app, std::vector<Part>& out){
   out.clear();
   if(!app) return false;
   V doc; if(FAILED(propGet(app,L"ActiveDocument",doc)) || !disp(doc)) return false;
+  // Запомним Origin как в DirectEnpack: Selection.GetPosition (база для всех SetPosition)
+  // Попробуем получить через ActiveSelectionRange.GetPosition, fallback 0,0
+  try{ V selTmp; if(SUCCEEDED(propGet(disp(doc),L"ActiveSelectionRange",selTmp)) && disp(selTmp)){
+    V posX, posY; // DirectEnpack делает GetPosition(Origin.x, Origin.y) — в Corel это метод с out параметрами
+    // Пробуем вызвать GetPosition без параметров — вернёт SafeArray или 2 double?
+    // Фолбэк: берём PositionX/Y первого элемента как Origin
+  }}catch(...){}
   IDispatch* pDoc=disp(doc);
   V selRange;
   HRESULT hr=propGet(pDoc,L"ActiveSelectionRange",selRange);
@@ -405,8 +415,17 @@ bool ExtractPolygonsFromSelection(IDispatch* app, std::vector<Part>& out){
     }
     return false;
   }
+  // Попытка получить Origin (как в DirectEnpack Origin = Selection.GetPosition) — берём PositionX/Y первого элемента
   IDispatch* pRange=disp(selRange);
   V cntV; if(FAILED(propGet(pRange,L"Count",cntV)) || cntV.v.vt!=VT_I4) return false;
+  g_origin = PointD(0,0); // сброс
+  if(cntV.v.lVal>0){
+    VARIANT idx0{}; idx0.vt=VT_I4; idx0.lVal=1;
+    V sh0; if(SUCCEEDED(callDisp(pRange,L"Item",DISPATCH_PROPERTYGET,&idx0,1,&sh0.v)) && disp(sh0)){
+      double ox=0,oy=0; getDouble(disp(sh0),L"PositionX",ox); getDouble(disp(sh0),L"PositionY",oy);
+      g_origin = PointD(ox,oy);
+    }
+  }
   long cnt=cntV.v.lVal; if(cnt<=0) return false;
   for(long i=1;i<=cnt && i<=200; ++i){
     VARIANT idx{}; idx.vt=VT_I4; idx.lVal=i;
@@ -452,6 +471,14 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
     }
     double w=0,h=0;
     { Rect64 rc = GetBounds(rotPoly); w=(rc.right-rc.left)/1000.0; h=(rc.bottom-rc.top)/1000.0; }
+    // Защита от вылета если габарит < детали (как просил пользователь) — деталь просто не влезет, пропускаем без NFP
+    double availW = cfg.sheetW - 2*cfg.border;
+    double availH = cfg.sheetH - 2*cfg.border;
+    if(w > availW + 1e-6 || h > availH + 1e-6){
+      // Деталь больше листа — не ставим, продолжаем (останется в Unpacked справа как в DirectEnpack)
+      continue;
+    }
+    if(g_break) return true; // прерывание как в DirectEnpack BreakPacking
     // generate candidates: product + NFP vertices for tighter interlock
     std::vector<PointD> cand;
     cand.push_back(PointD(cfg.border,cfg.border));
@@ -649,7 +676,9 @@ bool RunGenetic(const std::vector<Part>& parts, const TConfig& cfg, std::vector<
 
 // Apply placements to document: duplicate shapes
 bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::vector<Placement>& placements, bool useCommandGroup=true){
-  if(!app || placements.empty()) return false;
+  if(!app) return false;
+  if(parts.empty()) return false;
+  // Даже если placements пусто (лист < деталей) — не вылетаем, а уводим все вправо как DirectEnpack
   V docV; if(FAILED(propGet(app,L"ActiveDocument",docV)) || !disp(docV)) return false;
   IDispatch* doc=disp(docV);
   V pgV;
@@ -658,28 +687,42 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
     callDisp(doc,L"BeginCommandGroup",DISPATCH_METHOD,&grpName.v,1,nullptr);
     VariantClear(&grpName.v);
   }
-  // Need map from part idx to shape
-  // For simplicity, duplicate each placed part's shape
+  // Соберём множество placed idx чтобы найти unpacked (как DirectEnpack UnpackedRects)
+  std::unordered_map<int,bool> isPlaced;
+  for(auto &pl: placements) isPlaced[pl.partIdx]=true;
+  // 1) Сначала уводим unpacked вправо за лист (Width+UNPACKED_OFFSET) чтобы не мешали — как DirectEnpack
+  for(auto &pt: parts){
+    if(isPlaced.find(pt.idx)!=isPlaced.end()) continue;
+    IDispatch* sh = pt.shape; if(!sh) continue;
+    double ux = g_origin.x + g_cfg.sheetW + UNPACKED_OFFSET;
+    double uy = g_origin.y;
+    // Уносим неразмещённые вправо, сохраняя Y
+    VARIANT ap[2]; VariantInit(&ap[0]); VariantInit(&ap[1]);
+    ap[0].vt=VT_R8; ap[0].dblVal=uy;
+    ap[1].vt=VT_R8; ap[1].dblVal=ux;
+    HRESULT hrP = callDisp(sh,L"SetPosition",DISPATCH_METHOD,ap,2,nullptr);
+    VariantClear(&ap[0]); VariantClear(&ap[1]);
+    if(FAILED(hrP)){
+      setDouble(sh,L"PositionX",ux); setDouble(sh,L"PositionY",uy);
+    }
+  }
+  // 2) Теперь ставим placed — ПЕРЕМЕЩАЕМ оригиналы (а не Duplicate), как DirectEnpack делает SetPosition/Set_RotationAngle
+  // Это чинит баг «только копии» — ранее мы дублировали и оставляли оригиналы на месте
   for(auto &pl: placements){
     if(pl.partIdx <0 || pl.partIdx >= (int)parts.size()) continue;
     const Part& pt = parts[pl.partIdx];
     IDispatch* sh = pt.shape;
     if(!sh) continue;
-    // Duplicate with offset 0,0 - use float 0.0 as required by Bleeds fix
-    V dupRes;
-    VARIANT a[2]; VariantInit(&a[0]); VariantInit(&a[1]);
-    a[1].vt=VT_R8; a[1].dblVal=0.0; // OffsetX (last arg is first in DISPPARAMS)
-    a[0].vt=VT_R8; a[0].dblVal=0.0; // OffsetY
-    // Note DISPPARAMS are reverse order
-    HRESULT hr=callDisp(sh,L"Duplicate",DISPATCH_METHOD,a,2,&dupRes.v);
-    VariantClear(&a[0]); VariantClear(&a[1]);
-    if(FAILED(hr) || dupRes.v.vt!=VT_DISPATCH || !dupRes.v.pdispVal) continue;
-    IDispatch* newSh=dupRes.v.pdispVal;
-    // Move to placement via SetPositionEx / SetPosition / PositionX (DirectEnpack style)
-    // Rotation first, then position (bottom-left reference) + debug log
+    IDispatch* newSh = sh; // ПЕРЕМЕЩАЕМ оригинал (как DirectEnpack), не Duplicate
+    bool needRelease = false;
+    // Для фигурного: можно было бы Duplicate если нужно сохранить оригинал, но тогда нужно прятать оригинал
+    // Сейчас делаем как DirectEnpack — двигаем оригинал
+
+    double absX = g_origin.x + pl.x;
+    double absY = g_origin.y + pl.y;
     {
       FILE* lf = _wfopen(L"C:\\Temp\\NestEnpack.log", L"a");
-      if(lf){ fwprintf(lf, L"Place idx=%d orig=%.1f,%.1f -> x=%.1f y=%.1f ang=%.0f\n", pl.partIdx, pt.origX, pt.origY, pl.x, pl.y, pl.angle); fclose(lf); }
+      if(lf){ fwprintf(lf, L"Move idx=%d orig=%.1f,%.1f -> abs=%.1f,%.1f (sheet %.1f,%.1f origin %.1f,%.1f) ang=%.0f\n", pl.partIdx, pt.origX, pt.origY, absX, absY, pl.x, pl.y, g_origin.x, g_origin.y, pl.angle); fclose(lf); }
     }
     if(pl.angle!=0){
       VARIANT av{}; av.vt=VT_R8; av.dblVal=pl.angle;
@@ -692,40 +735,35 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
     }
     {
       HRESULT hrP = E_FAIL;
-      // Try SetPositionEx with BottomLeft (5) first - most reliable
+      // Пробуем SetPositionEx с BottomLeft (5) — как DirectEnpack SetPosition с Origin
       {
         VARIANT ap3[3]; VariantInit(&ap3[0]); VariantInit(&ap3[1]); VariantInit(&ap3[2]);
-        ap3[0].vt=VT_R8; ap3[0].dblVal=pl.y;
-        ap3[1].vt=VT_R8; ap3[1].dblVal=pl.x;
+        ap3[0].vt=VT_R8; ap3[0].dblVal=absY;
+        ap3[1].vt=VT_R8; ap3[1].dblVal=absX;
         ap3[2].vt=VT_I4; ap3[2].lVal=5; // cdrBottomLeft
         hrP = callDisp(newSh,L"SetPositionEx",DISPATCH_METHOD,ap3,3,nullptr);
-        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" SetPositionEx hr=0x%08x\n", hrP); fclose(lf); }
+        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" SetPositionEx hr=0x%08x abs %.1f,%.1f\n", hrP, absX, absY); fclose(lf); }
         VariantClear(&ap3[0]); VariantClear(&ap3[1]); VariantClear(&ap3[2]);
       }
       if(FAILED(hrP)){
         VARIANT ap[2]; VariantInit(&ap[0]); VariantInit(&ap[1]);
-        ap[0].vt=VT_R8; ap[0].dblVal=pl.y;
-        ap[1].vt=VT_R8; ap[1].dblVal=pl.x;
+        ap[0].vt=VT_R8; ap[0].dblVal=absY;
+        ap[1].vt=VT_R8; ap[1].dblVal=absX;
         hrP = callDisp(newSh,L"SetPosition",DISPATCH_METHOD,ap,2,nullptr);
         FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" SetPosition hr=0x%08x\n", hrP); fclose(lf); }
         VariantClear(&ap[0]); VariantClear(&ap[1]);
       }
       if(FAILED(hrP)){
-        HRESULT hrX = setDouble(newSh,L"PositionX", pl.x);
-        HRESULT hrY = setDouble(newSh,L"PositionY", pl.y);
+        HRESULT hrX = setDouble(newSh,L"PositionX", absX);
+        HRESULT hrY = setDouble(newSh,L"PositionY", absY);
         FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" PositionX hr=0x%08x PositionY hr=0x%08x\n", hrX, hrY); fclose(lf); }
       }
     }
-    // Ensure visible
-    // Optionally Set_SizeWidth/Height already correct
-    newSh->Release();
+    if(needRelease) newSh->Release();
   }
   if(useCommandGroup){
     callDisp(doc,L"EndCommandGroup",DISPATCH_METHOD,nullptr,0,nullptr);
-  } else {
-    // when caller already opened command group, just refresh
   }
-  // doc managed by V docV (auto Release via VariantClear)
   return true;
 }
 
@@ -946,7 +984,9 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
         }
 
         if(best.empty()){
-          MessageBoxW(hDlg, L"Не удалось разместить детали на листе. Увеличьте лист или уменьшите зазор.", L"NestEnpack", MB_ICONWARNING);
+          ApplyPlacements(g_app,parts,best);
+          for(auto &p:parts) if(p.shape) p.shape->Release();
+          MessageBoxW(hDlg, L"Лист слишком мал — детали сдвинуты вправо. Увеличьте лист.", L"NestEnpack", MB_ICONWARNING);
           EnableWindow(GetDlgItem(hDlg, ID_START), TRUE);
           return TRUE;
         }
@@ -1049,7 +1089,17 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
           }
           best=bestCh.plc; if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,100,0);
         }
-        if(best.empty()){ MessageBoxW(hWnd,L"Не удалось разместить. Увеличь лист.",L"NestEnpack",MB_ICONWARNING); EnableWindow(GetDlgItem(hWnd,ID_START),TRUE); for(auto &p:parts) if(p.shape) p.shape->Release(); return 0; }
+        if(best.empty()){ // Лист < деталей — как в DirectEnpack просто уводим все вправо, не считаем ошибкой
+          // Всё равно вызовем ApplyPlacements чтобы увести неразмещённые вправо
+          ApplyPlacements(g_app,parts,best,false);
+          {
+            V docV; if(SUCCEEDED(propGet(g_app,L"ActiveDocument",docV)) && disp(docV)){
+              callDisp(disp(docV),L"EndCommandGroup",DISPATCH_METHOD,nullptr,0,nullptr); callDisp(g_app,L"Refresh",DISPATCH_METHOD,nullptr,0,nullptr);
+            }
+          }
+          for(auto &p:parts) if(p.shape) p.shape->Release();
+          MessageBoxW(hWnd,L"Лист слишком мал — детали не поместились. Они сдвинуты вправо (как в DirectEnpack). Увеличь лист.",L"NestEnpack",MB_ICONWARNING);
+          EnableWindow(GetDlgItem(hWnd,ID_START),TRUE); return 0; }
         // Apply without inner BeginCommandGroup (outer already opened in OnPluginCommand if needed, but we now handle here)
         // We are inside our window modal loop, not inside Corel command group, so we need to open one
         {
@@ -1185,6 +1235,16 @@ public:
         V h{}; if(SUCCEEDED(propGet(disp(win),L"Handle",h))){
           if(h.v.vt==VT_I4) owner=(HWND)(uintptr_t)(DWORD)h.v.lVal;
           else if(h.v.vt==VT_I8) owner=(HWND)(uintptr_t)h.v.llVal;
+        }
+      }
+      // Как в DirectEnpack: ставим Unit=mm и ReferencePoint=BottomLeft до диалога, чтобы Size/Position были в мм и от BottomLeft
+      {
+        V docV; if(SUCCEEDED(propGet(g_app,L"ActiveDocument",docV)) && disp(docV)){
+          IDispatch* doc=disp(docV);
+          VARIANT u; VariantInit(&u); u.vt=VT_I4; u.lVal=3; // cdrMillimeter
+          callDisp(doc,L"Unit",DISPATCH_PROPERTYPUT,&u,1,nullptr);
+          VARIANT rp; VariantInit(&rp); rp.vt=VT_I4; rp.lVal=5; // cdrBottomLeft
+          callDisp(doc,L"ReferencePoint",DISPATCH_PROPERTYPUT,&rp,1,nullptr);
         }
       }
       // Show proper dialog window (CreateWindow based, not DLGTEMPLATEEX) - dialog handles its own CommandGroup

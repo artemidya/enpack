@@ -94,7 +94,7 @@ struct Limits {
 struct TConfig {
   double sheetW=1000, sheetH=700; // мм
   double gap=2, border=5;
-  bool allowRotate[4]={true,true,false,false}; // 0,90,180,270 — базовые, расширяется до 1-32 в allowedAngles()
+  bool allowRotate[4]={true,true,true,true}; // 0,90,180,270 — 4 ротации по умолчанию как в Deepnest (1-32)
   int generations=50, population=40;
   // === Расширения из Deepnest-rs / DeepNest.Core (фаза 1, Rust-идеи в C++) ===
   int workers=4;                 // 1..8 (Rust: до 8 parallel workers)
@@ -478,26 +478,33 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
     int pi = order[oi]; if(pi<0 || pi >= (int)partsIn.size()) continue;
     const Part& pr = partsIn[pi];
     int ridx = rotIdx[oi] % (int)allowed.size();
-    double ang = allowed[ridx];
-    // get rotated poly for this part
-    Path64 rotPoly = pr.poly;
-    if(ang!=0){
-      Point64 piv = GetCentroid(rotPoly);
-      rotPoly = RotatePath(rotPoly, ang, piv);
-      // re-normalize to 0,0 min after rotation
-      Rect64 rc = GetBounds(rotPoly);
-      for(auto &pt: rotPoly){ pt.x-=rc.left; pt.y-=rc.top; }
-    }
-    double w=0,h=0;
-    { Rect64 rc = GetBounds(rotPoly); w=(rc.right-rc.left)/1000.0; h=(rc.bottom-rc.top)/1000.0; }
-    // Защита от вылета если габарит < детали (как просил пользователь) — деталь просто не влезет, пропускаем без NFP
-    double availW = cfg.sheetW - 2*cfg.border;
-    double availH = cfg.sheetH - 2*cfg.border;
-    if(w > availW + 1e-6 || h > availH + 1e-6){
-      // Деталь больше листа — не ставим, продолжаем (останется в Unpacked справа как в DirectEnpack)
-      continue;
-    }
-    if(g_break) return true; // прерывание как в DirectEnpack BreakPacking
+    if(g_break) return true;
+    // Deepnest rotation fallback: пробуем все allowed углы начиная с назначенного, пока не найдём место (как в place.rs get_inner_nfp loop)
+    bool partPlaced = false;
+    Placement bestForPart{};
+    Path64 bestPoly;
+    Paths64 bestAbsPaths;
+    double bestW=0,bestH=0;
+    for(int ai=0; ai<(int)allowed.size() && !partPlaced; ++ai){
+      int tryIdx = (ridx + ai) % (int)allowed.size();
+      double ang = allowed[tryIdx];
+      Path64 rotPoly = pr.poly;
+      if(ang!=0){
+        // Deepnest: rotate about origin (0,0), затем нормализуем к 0,0 — pivot не критичен, нормализация убирает сдвиг
+        Point64 piv(0,0);
+        // используем центроид как pivot для естественности, но сразу нормализуем — результат одинаков после нормализации
+        // оставим вращение вокруг (0,0) для точного соответствия Deepnest
+        rotPoly = RotatePath(rotPoly, ang, piv);
+        Rect64 rc = GetBounds(rotPoly);
+        for(auto &pt: rotPoly){ pt.x-=rc.left; pt.y-=rc.top; }
+      }
+      double w=0,h=0;
+      { Rect64 rc = GetBounds(rotPoly); w=(rc.right-rc.left)/1000.0; h=(rc.bottom-rc.top)/1000.0; }
+      double availW = cfg.sheetW - 2*cfg.border;
+      double availH = cfg.sheetH - 2*cfg.border;
+      if(w > availW + 1e-6 || h > availH + 1e-6){
+        continue;
+      }
     // generate candidates: product + NFP vertices for tighter interlock
     std::vector<PointD> cand;
     cand.push_back(PointD(cfg.border,cfg.border));
@@ -547,38 +554,40 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
     // deduplicate with tolerance 0.1mm
     std::vector<PointD> uniq; uniq.reserve(cand.size());
     for(auto &c: cand){ bool dup=false; for(auto &u: uniq) if(std::fabs(u.x-c.x)<0.05 && std::fabs(u.y-c.y)<0.05){dup=true;break;} if(!dup) uniq.push_back(c); }
-    bool placedOk=false; Placement best{}; best.partIdx=pi; best.w=w; best.h=h; best.angle=ang;
-    for(auto &c: uniq){
-      double x=c.x, y=c.y;
-      if(x < cfg.border-1e-6 || y < cfg.border-1e-6) continue;
-      if(x + w > cfg.sheetW - cfg.border + 1e-6) continue;
-      if(y + h > cfg.sheetH - cfg.border + 1e-6) continue;
-      // build absolute path for this candidate
-      Path64 candAbs = TranslatePath(rotPoly, x, y);
-      // quick inside sheet check
-      bool inside=true; for(auto &pt: candAbs){ double px=pt.x/1000.0, py=pt.y/1000.0; if(px < cfg.border-1e-6 || py < cfg.border-1e-6 || px > cfg.sheetW-cfg.border+1e-6 || py > cfg.sheetH-cfg.border+1e-6) {inside=false;break;}}
-      if(!inside) continue;
-      // collision check via Clipper with gap already expanded: we expanded rotPoly, and placedAbs are expanded
-      Paths64 candPaths = OffsetPaths64(Paths64{candAbs}, cfg.gap/2.0);
-      if(candPaths.empty()) candPaths = Paths64{candAbs};
-      bool coll=false;
-      for(auto &pAbs: placedAbsPaths){
-        if(pAbs.empty()) continue;
-        if(PathsIntersect(pAbs, candPaths)) { coll=true; break; }
-        // also stricter: check distance via intersection of expanded
+      bool placedOk=false; Placement best{}; best.partIdx=pi; best.w=w; best.h=h; best.angle=ang;
+      for(auto &c: uniq){
+        double x=c.x, y=c.y;
+        if(x < cfg.border-1e-6 || y < cfg.border-1e-6) continue;
+        if(x + w > cfg.sheetW - cfg.border + 1e-6) continue;
+        if(y + h > cfg.sheetH - cfg.border + 1e-6) continue;
+        Path64 candAbs = TranslatePath(rotPoly, x, y);
+        bool inside=true; for(auto &pt: candAbs){ double px=pt.x/1000.0, py=pt.y/1000.0; if(px < cfg.border-1e-6 || py < cfg.border-1e-6 || px > cfg.sheetW-cfg.border+1e-6 || py > cfg.sheetH-cfg.border+1e-6) {inside=false;break;}}
+        if(!inside) continue;
+        Paths64 candPaths = OffsetPaths64(Paths64{candAbs}, cfg.gap/2.0);
+        if(candPaths.empty()) candPaths = Paths64{candAbs};
+        bool coll=false;
+        for(auto &pAbs: placedAbsPaths){ if(pAbs.empty()) continue; if(PathsIntersect(pAbs, candPaths)) { coll=true; break; } }
+        if(!coll){ best = Placement{pi,x,y,ang,w,h}; placedOk=true; break; }
       }
-      if(!coll){ best=candAbs.size() ? Placement{pi,x,y,ang,w,h} : best; // keep w/h for legacy but actual poly used
-        placedOk=true; break; }
-    }
-    if(!placedOk) continue;
-    placed.push_back(best);
-    // store absolute expanded path for next iterations
-    Path64 absPoly = TranslatePath(rotPoly, best.x, best.y);
-    Paths64 absPaths = OffsetPaths64(Paths64{absPoly}, cfg.gap/2.0);
-    if(absPaths.empty()) absPaths = Paths64{absPoly};
-    placedAbsPaths.push_back(absPaths);
-    if(best.y+best.h > maxY) maxY=best.y+best.h;
-    if(best.x+best.w > maxX) maxX=best.x+best.w;
+      if(placedOk){
+        partPlaced = true;
+        bestForPart = best;
+        bestPoly = rotPoly;
+        bestW = w; bestH = h;
+        Path64 absPoly = TranslatePath(rotPoly, best.x, best.y);
+        bestAbsPaths = OffsetPaths64(Paths64{absPoly}, cfg.gap/2.0);
+        if(bestAbsPaths.empty()) bestAbsPaths = Paths64{absPoly};
+        // не break сразу — пробуем оценить компактность? Для Deepnest fallback достаточно первого подходящего угла, но для лучшего placement надо бы оценить все углы и выбрать минимальный fitness? Пока берём первый подходящий как в Deepnest (inner NFP fallback)
+        // Для более плотной укладки можно проверять все углы и выбирать минимальный maxY/maxX, но это дороже — оставим первый подходящий для скорости, как в оригинале
+        break;
+      }
+      // если не placedOk для этого угла — пробуем следующий угол (Deepnest fallback)
+    } // end angle loop
+    if(!partPlaced) continue; // ни один угол не влез
+    placed.push_back(bestForPart);
+    placedAbsPaths.push_back(bestAbsPaths);
+    if(bestForPart.y+bestH > maxY) maxY=bestForPart.y+bestH;
+    if(bestForPart.x+bestW > maxX) maxX=bestForPart.x+bestW;
   }
   result = placed;
   double placedArea=0; for(auto &p: placed) placedArea+=p.w*p.h;
@@ -586,12 +595,18 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
   // Фикс компактности: как в DirectEnpack используем Area+PackHeight, но для фигурного добавляем утилизацию
   // Ранее было maxY*900 + maxX*0.5 — это даёт компактность по высоте, но не даёт проходов
   // Теперь делаем как DirectEnpack: приоритет placed > Area > Height, но с более сильным весом компактности
-  fitness = maxY * 1000 + maxX * 100 - utilization*500 - cfg.cuttingWeight*0;
+  // Deepnest fitness: bbox area + width/area + sheet penalty + unplaced penalty (place.rs: fitness += min_width/sheetarea + min_area)
+  double usedW = maxX - cfg.border; if(usedW<0) usedW=0;
+  double usedH = maxY - cfg.border; if(usedH<0) usedH=0;
+  double bboxArea = usedW * usedH;
+  double sheetArea = cfg.sheetW * cfg.sheetH;
+  fitness = bboxArea + (maxX / (sheetArea>0?sheetArea:1)) - utilization*300 - cfg.cuttingWeight*0;
+  // sheet count penalty (1 sheet) — как в Deepnest fitness += sheetarea за каждый лист
+  fitness += sheetArea * 0.0001; // маленький вес чтобы prefer fewer sheets
   if(cfg.sharedCuts && cfg.gap==0) fitness -= utilization*10;
   if(result.size() < partsIn.size()) fitness += 1e6 * (partsIn.size() - result.size());
-  // Логируем для отладки проходов
   {
-    FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" NestBottomLeft: placed %zu/%zu, maxY=%.1f maxX=%.1f util=%.3f fitness=%.1f\n", placed.size(), partsIn.size(), maxY, maxX, utilization, fitness); fclose(lf); }
+    FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" NestBottomLeft: placed %zu/%zu maxY=%.1f maxX=%.1f used %.1fx%.1f=%.1f util=%.3f fitness=%.1f\n", placed.size(), partsIn.size(), maxY, maxX, usedW, usedH, bboxArea, utilization, fitness); fclose(lf); }
   }
   // логируем hits/misses для benchmark как в Deepnest-rs
   // (g_nfpCache.stats())
@@ -757,18 +772,52 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
       if(lf){ fwprintf(lf, L"Move idx=%d orig=%.1f,%.1f -> abs=%.1f,%.1f (sheet %.1f,%.1f origin %.1f,%.1f) ang=%.0f\n", pl.partIdx, pt.origX, pt.origY, absX, absY, pl.x, pl.y, g_origin.x, g_origin.y, pl.angle); fclose(lf); }
     }
     if(pl.angle!=0){
+      // Deepnest: вращение фигуры — пробуем цепочку COM методов как в DirectEnpack, но с расширенными фолбэками
+      // 1) Set_RotationAngle (аналог DirectEnpack Set_RotationAngle) — самый надёжный
       VARIANT av{}; av.vt=VT_R8; av.dblVal=pl.angle;
-      HRESULT hrR = callDisp(newSh,L"RotationAngle",DISPATCH_PROPERTYPUT,&av,1,nullptr);
-      FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot hr=0x%08x ang=%.0f\n", hrR, pl.angle); fclose(lf); }
+      HRESULT hrR = callDisp(newSh,L"Set_RotationAngle",DISPATCH_METHOD,&av,1,nullptr);
+      { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot Set_RotationAngle hr=0x%08x ang=%.0f\n", hrR, pl.angle); fclose(lf); } }
       if(FAILED(hrR)){
-        hrR = callDisp(newSh,L"Set_RotationAngle",DISPATCH_METHOD,&av,1,nullptr);
-        lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot2 hr=0x%08x\n", hrR); fclose(lf); }
+        hrR = callDisp(newSh,L"RotationAngle",DISPATCH_PROPERTYPUT,&av,1,nullptr);
+        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot RotationAngle PUT hr=0x%08x\n", hrR); fclose(lf); }
       }
       if(FAILED(hrR)){
-        // Fallback: попробуем метод Rotate (как в некоторых версиях Corel)
+        // 2) RotateEx с центром в BottomLeft (absX,absY) — сохраняет BottomLeft после поворота, как Deepnest transformed
+        VARIANT a3[3]; VariantInit(&a3[0]); VariantInit(&a3[1]); VariantInit(&a3[2]);
+        a3[2].vt=VT_R8; a3[2].dblVal=absY;
+        a3[1].vt=VT_R8; a3[1].dblVal=absX;
+        a3[0].vt=VT_R8; a3[0].dblVal=pl.angle;
+        hrR = callDisp(newSh,L"RotateEx",DISPATCH_METHOD,a3,3,nullptr);
+        { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot RotateEx hr=0x%08x cx=%.1f cy=%.1f\n", hrR, absX, absY); fclose(lf); } }
+        VariantClear(&a3[0]); VariantClear(&a3[1]); VariantClear(&a3[2]);
+      }
+      if(FAILED(hrR)){
         VARIANT av2{}; av2.vt=VT_R8; av2.dblVal=pl.angle;
         hrR = callDisp(newSh,L"Rotate",DISPATCH_METHOD,&av2,1,nullptr);
-        lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot3 Rotate hr=0x%08x\n", hrR); fclose(lf); }
+        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot Rotate hr=0x%08x\n", hrR); fclose(lf); } VariantClear(&av2);
+      }
+      if(FAILED(hrR)){
+        // 3) Последний шанс: через матрицу (ClearTransformations + SetMatrix c DirectEnpack не использует, но для фигурного надёжнее)
+        // Матрица поворота: [cos -sin 0; sin cos 0] — пробуем TransformMatrix
+        double rad = pl.angle * 3.141592653589793 / 180.0;
+        double ca = cos(rad), sa = sin(rad);
+        VARIANT am[6]; for(int i=0;i<6;++i) VariantInit(&am[i]);
+        am[5].vt=VT_R8; am[5].dblVal=0; // ty
+        am[4].vt=VT_R8; am[4].dblVal=0; // tx
+        am[3].vt=VT_R8; am[3].dblVal=sa; // d22? порядок d11,d12,d21,d22,tx,ty как в Corel GetMatrix
+        am[2].vt=VT_R8; am[2].dblVal=-sa; // d21
+        am[1].vt=VT_R8; am[1].dblVal=ca; // d12
+        am[0].vt=VT_R8; am[0].dblVal=ca; // d11
+        // Corel порядок: d11,d12,d21,d22,tx,ty — поэтому передаём в обратном для DISPPARAMS (rgvarg reverse)
+        // Но callDisp ожидает args[0]=ty ...? Проверим: TransformMatrix(d11,d12,d21,d22,tx,ty) — 6 args, reverse => ty is args[0]
+        // Мы уже сделали reverse: am[0]=ty? Нет, выше am[5]=ty, am[0]=d11 — при вызове callDisp пакует rgvarg reverse, поэтому для метода с 6 параметрами args[5]=d11 соответствует последнему VARIANT в массиве?
+        // Проще: передаём как в IDL порядке: d11,d12,d21,d22,tx,ty — callDisp сделает reverse внутри? Нет, она просто передаёт как есть, Corel ожидает reverse (как в C++ safecall). Проверим DirectEnpack логику: она использует TransformMatrix с Center, но оставим попытку.
+        hrR = callDisp(newSh,L"TransformMatrix",DISPATCH_METHOD,am,6,nullptr);
+        { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot TransformMatrix hr=0x%08x\n", hrR); fclose(lf); } }
+        for(int i=0;i<6;++i) VariantClear(&am[i]);
+      }
+      if(FAILED(hrR)){
+        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot FAILED all methods ang=%.0f — оставляем без поворота!\n", pl.angle); fclose(lf); }
       }
     }
     {

@@ -419,12 +419,31 @@ bool ExtractPolygonsFromSelection(IDispatch* app, std::vector<Part>& out){
   IDispatch* pRange=disp(selRange);
   V cntV; if(FAILED(propGet(pRange,L"Count",cntV)) || cntV.v.vt!=VT_I4) return false;
   g_origin = PointD(0,0); // сброс
-  if(cntV.v.lVal>0){
-    VARIANT idx0{}; idx0.vt=VT_I4; idx0.lVal=1;
-    V sh0; if(SUCCEEDED(callDisp(pRange,L"Item",DISPATCH_PROPERTYGET,&idx0,1,&sh0.v)) && disp(sh0)){
-      double ox=0,oy=0; getDouble(disp(sh0),L"PositionX",ox); getDouble(disp(sh0),L"PositionY",oy);
-      g_origin = PointD(ox,oy);
+  // Пробуем как в DirectEnpack: Selection.GetPosition(Origin.x, Origin.y)
+  {
+    V posRes; // попробуем вызвать GetPosition с out параметрами
+    // DirectEnpack делает cominvk Selection,GetPosition,Origin.x,Origin.y — в C++ это два double* out
+    // Попробуем через IDispatch: GetPosition с 2 VARIANT BYREF
+    VARIANT outX{}, outY{};
+    VariantInit(&outX); VariantInit(&outY);
+    outX.vt = VT_R8|VT_BYREF; outX.pdblVal = new double(0);
+    outY.vt = VT_R8|VT_BYREF; outY.pdblVal = new double(0);
+    VARIANT args[2]; args[0]=outY; args[1]=outX; // reverse order
+    HRESULT hrPos = callDisp(pRange,L"GetPosition",DISPATCH_METHOD,args,2,nullptr);
+    if(SUCCEEDED(hrPos)){
+      g_origin = PointD(*outX.pdblVal, *outY.pdblVal);
+    } else {
+      // fallback: PositionX/Y первого элемента
+      if(cntV.v.lVal>0){
+        VARIANT idx0{}; idx0.vt=VT_I4; idx0.lVal=1;
+        V sh0; if(SUCCEEDED(callDisp(pRange,L"Item",DISPATCH_PROPERTYGET,&idx0,1,&sh0.v)) && disp(sh0)){
+          double ox=0,oy=0; getDouble(disp(sh0),L"PositionX",ox); getDouble(disp(sh0),L"PositionY",oy);
+          g_origin = PointD(ox,oy);
+        }
+      }
     }
+    delete outX.pdblVal; delete outY.pdblVal;
+    VariantClear(&outX); VariantClear(&outY);
   }
   long cnt=cntV.v.lVal; if(cnt<=0) return false;
   for(long i=1;i<=cnt && i<=200; ++i){
@@ -564,10 +583,16 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
   result = placed;
   double placedArea=0; for(auto &p: placed) placedArea+=p.w*p.h;
   double utilization = placedArea / (cfg.sheetW*cfg.sheetH);
-  // Rust-style фитнес: placed приоритет > sheets > compactness + cuttingWeight
-  fitness = maxY*900 + maxX*0.5 - utilization*200 - cfg.cuttingWeight*0; // cuttingWeight зарезервирован для mergedLength
-  if(cfg.sharedCuts && cfg.gap==0) fitness -= utilization*10; // поощряем shared cuts
+  // Фикс компактности: как в DirectEnpack используем Area+PackHeight, но для фигурного добавляем утилизацию
+  // Ранее было maxY*900 + maxX*0.5 — это даёт компактность по высоте, но не даёт проходов
+  // Теперь делаем как DirectEnpack: приоритет placed > Area > Height, но с более сильным весом компактности
+  fitness = maxY * 1000 + maxX * 100 - utilization*500 - cfg.cuttingWeight*0;
+  if(cfg.sharedCuts && cfg.gap==0) fitness -= utilization*10;
   if(result.size() < partsIn.size()) fitness += 1e6 * (partsIn.size() - result.size());
+  // Логируем для отладки проходов
+  {
+    FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" NestBottomLeft: placed %zu/%zu, maxY=%.1f maxX=%.1f util=%.3f fitness=%.1f\n", placed.size(), partsIn.size(), maxY, maxX, utilization, fitness); fclose(lf); }
+  }
   // логируем hits/misses для benchmark как в Deepnest-rs
   // (g_nfpCache.stats())
   // If we used true poly area, compute more accurate fitness via bbox area of placedAbs?
@@ -706,17 +731,24 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
       setDouble(sh,L"PositionX",ux); setDouble(sh,L"PositionY",uy);
     }
   }
-  // 2) Теперь ставим placed — ПЕРЕМЕЩАЕМ оригиналы (а не Duplicate), как DirectEnpack делает SetPosition/Set_RotationAngle
-  // Это чинит баг «только копии» — ранее мы дублировали и оставляли оригиналы на месте
+  // 2) Ставим placed — СОЗДАЁМ КОПИИ (как было до фикса, но теперь с правильным Origin и поворотом)
+  // DirectEnpack перемещает оригиналы, но для фигурного удобнее дублировать и оставлять оригиналы
+  // Поэтому делаем Duplicate как раньше, но с правильным позиционированием (Origin + pl.x/y)
   for(auto &pl: placements){
     if(pl.partIdx <0 || pl.partIdx >= (int)parts.size()) continue;
     const Part& pt = parts[pl.partIdx];
     IDispatch* sh = pt.shape;
     if(!sh) continue;
-    IDispatch* newSh = sh; // ПЕРЕМЕЩАЕМ оригинал (как DirectEnpack), не Duplicate
-    bool needRelease = false;
-    // Для фигурного: можно было бы Duplicate если нужно сохранить оригинал, но тогда нужно прятать оригинал
-    // Сейчас делаем как DirectEnpack — двигаем оригинал
+    // Дублируем как в оригинальном NestEnpack — создаём копию, а оригинал оставляем (или уводим вправо если unpacked)
+    V dupRes;
+    VARIANT a[2]; VariantInit(&a[0]); VariantInit(&a[1]);
+    a[1].vt=VT_R8; a[1].dblVal=0.0;
+    a[0].vt=VT_R8; a[0].dblVal=0.0;
+    HRESULT hrDup = callDisp(sh,L"Duplicate",DISPATCH_METHOD,a,2,&dupRes.v);
+    VariantClear(&a[0]); VariantClear(&a[1]);
+    if(FAILED(hrDup) || dupRes.v.vt!=VT_DISPATCH || !dupRes.v.pdispVal) continue;
+    IDispatch* newSh = dupRes.v.pdispVal;
+    bool needRelease = true;
 
     double absX = g_origin.x + pl.x;
     double absY = g_origin.y + pl.y;
@@ -727,10 +759,16 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
     if(pl.angle!=0){
       VARIANT av{}; av.vt=VT_R8; av.dblVal=pl.angle;
       HRESULT hrR = callDisp(newSh,L"RotationAngle",DISPATCH_PROPERTYPUT,&av,1,nullptr);
-      FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot hr=0x%08x\n", hrR); fclose(lf); }
+      FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot hr=0x%08x ang=%.0f\n", hrR, pl.angle); fclose(lf); }
       if(FAILED(hrR)){
         hrR = callDisp(newSh,L"Set_RotationAngle",DISPATCH_METHOD,&av,1,nullptr);
         lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot2 hr=0x%08x\n", hrR); fclose(lf); }
+      }
+      if(FAILED(hrR)){
+        // Fallback: попробуем метод Rotate (как в некоторых версиях Corel)
+        VARIANT av2{}; av2.vt=VT_R8; av2.dblVal=pl.angle;
+        hrR = callDisp(newSh,L"Rotate",DISPATCH_METHOD,&av2,1,nullptr);
+        lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot3 Rotate hr=0x%08x\n", hrR); fclose(lf); }
       }
     }
     {
@@ -897,7 +935,7 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
         cfg.allowRotate[3]=IsDlgButtonChecked(hDlg, IDC_ROT270)==BST_CHECKED;
         std::wstring err;
         if(!cfg.validate(err)){ MessageBoxW(hDlg, err.c_str(), L"NestEnpack — ошибка", MB_ICONWARNING); return TRUE; }
-        g_cfg=cfg; g_break=false;
+        g_cfg=cfg; g_break=false; // запомним для ApplyPlacements (Unpacked offset)
         EnableWindow(GetDlgItem(hDlg, ID_START), FALSE);
         if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,0,0);
         // run nesting
@@ -1074,11 +1112,15 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
           int pop=cfg.population; if(pop<10)pop=10; if(pop>100)pop=100; int gens=cfg.generations; if(gens<1)gens=1; if(gens>200)gens=200;
           std::vector<Chrom> population; population.reserve(pop); for(int i=0;i<pop;++i) population.push_back(randomChrom());
           Chrom bestCh=*std::min_element(population.begin(),population.end(),[](auto&a,auto&b){return a.fit<b.fit;});
+          // Логируем начало генетики для диагностики проходов
+          { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Genetic start: n=%d pop=%d gens=%d allowed=%zu\n", n, pop, gens, allowed.size()); fclose(lf); } }
           for(int g=0;g<gens;++g){
             if(g_break) break;
             std::sort(population.begin(),population.end(),[](auto&a,auto&b){return a.fit<b.fit;});
             if(population[0].fit<bestCh.fit) bestCh=population[0];
             if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,(g*100)/gens,0);
+            // Лог каждого поколения для диагностики компактности
+            if(g%10==0){ FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Gen %d: best fit=%.1f placed=%zu\n", g, bestCh.fit, bestCh.plc.size()); fclose(lf); } }
             MSG m; while(PeekMessage(&m,nullptr,0,0,PM_REMOVE)){ TranslateMessage(&m); DispatchMessage(&m); }
             std::vector<Chrom> next; next.push_back(population[0]); if(population.size()>1) next.push_back(population[1]);
             while((int)next.size()<pop){

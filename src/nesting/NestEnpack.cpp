@@ -27,6 +27,47 @@
 #include "clipper2/clipper.minkowski.h"
 #include "clipper2/clipper.offset.h"
 
+#define NESTENPACK_VERSION L"2025.12.10-v2 TZ-лог + удобная форма"
+// Логгер в C:\\TZ как попросил пользователь + фолбэк в C:\\Temp
+#include <cstdarg>
+#include <ctime>
+#include <direct.h>
+inline void EnsureTZDir(){
+  // C:\\TZ может быть файлом или папкой — пробуем создать как папку
+  CreateDirectoryW(L"C:\\TZ", nullptr);
+  CreateDirectoryW(L"C:\\Temp", nullptr);
+}
+inline std::wstring TZLogPath(){
+  DWORD attr = GetFileAttributesW(L"C:\\TZ");
+  if(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)){
+    return L"C:\\TZ\\NestEnpack.log";
+  }
+  // если C:\\TZ — файл, пишем прямо туда
+  if(attr != INVALID_FILE_ATTRIBUTES) return L"C:\\TZ";
+  // иначе считаем что это папка
+  return L"C:\\TZ\\NestEnpack.log";
+}
+inline void LogTZ(const wchar_t* fmt, ...){
+  EnsureTZDir();
+  wchar_t buf[2048];
+  va_list ap; va_start(ap, fmt); vswprintf(buf, 2048, fmt, ap); va_end(ap);
+  // timestamp
+  SYSTEMTIME st; GetLocalTime(&st);
+  wchar_t line[2300]; swprintf(line,2300,L"[%02d:%02d:%02d.%03d] %s\r\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
+  std::wstring path = TZLogPath();
+  FILE* f = _wfopen(path.c_str(), L"a, ccs=UTF-8");
+  if(!f) f = _wfopen(L"C:\\Temp\\NestEnpack.log", L"a, ccs=UTF-8");
+  if(f){ fputws(line, f); fclose(f); }
+  // дублируем в старый лог для совместимости
+  FILE* f2 = _wfopen(L"C:\\Temp\\NestEnpack.log", L"a, ccs=UTF-8");
+  if(f2 && path != L"C:\\Temp\\NestEnpack.log"){ fputws(line, f2); fclose(f2); }
+}
+inline void LogTZ_A(const char* fmt, ...){
+  char buf[2048]; va_list ap; va_start(ap, fmt); vsnprintf(buf, 2048, fmt, ap); va_end(ap);
+  wchar_t wbuf[2048]; MultiByteToWideChar(CP_UTF8,0,buf,-1,wbuf,2048);
+  LogTZ(L"%s", wbuf);
+}
+
 using namespace Clipper2Lib;
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -606,7 +647,7 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
   if(cfg.sharedCuts && cfg.gap==0) fitness -= utilization*10;
   if(result.size() < partsIn.size()) fitness += 1e6 * (partsIn.size() - result.size());
   {
-    FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" NestBottomLeft: placed %zu/%zu maxY=%.1f maxX=%.1f used %.1fx%.1f=%.1f util=%.3f fitness=%.1f\n", placed.size(), partsIn.size(), maxY, maxX, usedW, usedH, bboxArea, utilization, fitness); fclose(lf); }
+    LogTZ(L" NestBottomLeft: placed %zu/%zu maxY=%.1f maxX=%.1f used %.1fx%.1f=%.1f util=%.3f fitness=%.1f", placed.size(), partsIn.size(), maxY, maxX, usedW, usedH, bboxArea, utilization, fitness);
   }
   // логируем hits/misses для benchmark как в Deepnest-rs
   // (g_nfpCache.stats())
@@ -768,18 +809,17 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
     double absX = g_origin.x + pl.x;
     double absY = g_origin.y + pl.y;
     {
-      FILE* lf = _wfopen(L"C:\\Temp\\NestEnpack.log", L"a");
-      if(lf){ fwprintf(lf, L"Move idx=%d orig=%.1f,%.1f -> abs=%.1f,%.1f (sheet %.1f,%.1f origin %.1f,%.1f) ang=%.0f\n", pl.partIdx, pt.origX, pt.origY, absX, absY, pl.x, pl.y, g_origin.x, g_origin.y, pl.angle); fclose(lf); }
+      LogTZ(L"Move idx=%d orig=%.1f,%.1f -> abs=%.1f,%.1f (sheet %.1f,%.1f origin %.1f,%.1f) ang=%.0f", pl.partIdx, pt.origX, pt.origY, absX, absY, pl.x, pl.y, g_origin.x, g_origin.y, pl.angle);
     }
     if(pl.angle!=0){
       // Deepnest: вращение фигуры — пробуем цепочку COM методов как в DirectEnpack, но с расширенными фолбэками
       // 1) Set_RotationAngle (аналог DirectEnpack Set_RotationAngle) — самый надёжный
       VARIANT av{}; av.vt=VT_R8; av.dblVal=pl.angle;
       HRESULT hrR = callDisp(newSh,L"Set_RotationAngle",DISPATCH_METHOD,&av,1,nullptr);
-      { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot Set_RotationAngle hr=0x%08x ang=%.0f\n", hrR, pl.angle); fclose(lf); } }
+      LogTZ(L" Rot Set_RotationAngle hr=0x%08x ang=%.0f", hrR, pl.angle);
       if(FAILED(hrR)){
         hrR = callDisp(newSh,L"RotationAngle",DISPATCH_PROPERTYPUT,&av,1,nullptr);
-        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot RotationAngle PUT hr=0x%08x\n", hrR); fclose(lf); }
+        LogTZ(L" Rot RotationAngle PUT hr=0x%08x", hrR);
       }
       if(FAILED(hrR)){
         // 2) RotateEx с центром в BottomLeft (absX,absY) — сохраняет BottomLeft после поворота, как Deepnest transformed
@@ -788,13 +828,13 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
         a3[1].vt=VT_R8; a3[1].dblVal=absX;
         a3[0].vt=VT_R8; a3[0].dblVal=pl.angle;
         hrR = callDisp(newSh,L"RotateEx",DISPATCH_METHOD,a3,3,nullptr);
-        { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot RotateEx hr=0x%08x cx=%.1f cy=%.1f\n", hrR, absX, absY); fclose(lf); } }
+        LogTZ(L" Rot RotateEx hr=0x%08x cx=%.1f cy=%.1f", hrR, absX, absY);
         VariantClear(&a3[0]); VariantClear(&a3[1]); VariantClear(&a3[2]);
       }
       if(FAILED(hrR)){
         VARIANT av2{}; av2.vt=VT_R8; av2.dblVal=pl.angle;
         hrR = callDisp(newSh,L"Rotate",DISPATCH_METHOD,&av2,1,nullptr);
-        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot Rotate hr=0x%08x\n", hrR); fclose(lf); } VariantClear(&av2);
+        LogTZ(L" Rot Rotate hr=0x%08x", hrR); VariantClear(&av2);
       }
       if(FAILED(hrR)){
         // 3) Последний шанс: через матрицу (ClearTransformations + SetMatrix c DirectEnpack не использует, но для фигурного надёжнее)
@@ -813,11 +853,11 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
         // Мы уже сделали reverse: am[0]=ty? Нет, выше am[5]=ty, am[0]=d11 — при вызове callDisp пакует rgvarg reverse, поэтому для метода с 6 параметрами args[5]=d11 соответствует последнему VARIANT в массиве?
         // Проще: передаём как в IDL порядке: d11,d12,d21,d22,tx,ty — callDisp сделает reverse внутри? Нет, она просто передаёт как есть, Corel ожидает reverse (как в C++ safecall). Проверим DirectEnpack логику: она использует TransformMatrix с Center, но оставим попытку.
         hrR = callDisp(newSh,L"TransformMatrix",DISPATCH_METHOD,am,6,nullptr);
-        { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot TransformMatrix hr=0x%08x\n", hrR); fclose(lf); } }
+        LogTZ(L" Rot TransformMatrix hr=0x%08x", hrR);
         for(int i=0;i<6;++i) VariantClear(&am[i]);
       }
       if(FAILED(hrR)){
-        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Rot FAILED all methods ang=%.0f — оставляем без поворота!\n", pl.angle); fclose(lf); }
+        LogTZ(L" Rot FAILED all methods ang=%.0f — оставляем без поворота!", pl.angle);
       }
     }
     {
@@ -829,7 +869,7 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
         ap3[1].vt=VT_R8; ap3[1].dblVal=absX;
         ap3[2].vt=VT_I4; ap3[2].lVal=5; // cdrBottomLeft
         hrP = callDisp(newSh,L"SetPositionEx",DISPATCH_METHOD,ap3,3,nullptr);
-        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" SetPositionEx hr=0x%08x abs %.1f,%.1f\n", hrP, absX, absY); fclose(lf); }
+        LogTZ(L" SetPositionEx hr=0x%08x abs %.1f,%.1f", hrP, absX, absY);
         VariantClear(&ap3[0]); VariantClear(&ap3[1]); VariantClear(&ap3[2]);
       }
       if(FAILED(hrP)){
@@ -837,13 +877,13 @@ bool ApplyPlacements(IDispatch* app, const std::vector<Part>& parts, const std::
         ap[0].vt=VT_R8; ap[0].dblVal=absY;
         ap[1].vt=VT_R8; ap[1].dblVal=absX;
         hrP = callDisp(newSh,L"SetPosition",DISPATCH_METHOD,ap,2,nullptr);
-        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" SetPosition hr=0x%08x\n", hrP); fclose(lf); }
+        LogTZ(L" SetPosition hr=0x%08x", hrP);
         VariantClear(&ap[0]); VariantClear(&ap[1]);
       }
       if(FAILED(hrP)){
         HRESULT hrX = setDouble(newSh,L"PositionX", absX);
         HRESULT hrY = setDouble(newSh,L"PositionY", absY);
-        FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" PositionX hr=0x%08x PositionY hr=0x%08x\n", hrX, hrY); fclose(lf); }
+        LogTZ(L" PositionX hr=0x%08x PositionY hr=0x%08x", hrX, hrY);
       }
     }
     if(needRelease) newSh->Release();
@@ -1100,34 +1140,46 @@ HWND g_hDlgWin=nullptr;
 LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
   switch(msg){
     case WM_CREATE: {
-      HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-      HFONT hBetter = CreateFontW(-13,0,0,0,400,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-      if(hBetter) hFont = hBetter;
-      auto lab=[&](int x,int y,int w,int h,const wchar_t* t){ HWND c=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|SS_LEFT,x,y,w,h,hWnd,nullptr,g_hMod,nullptr); if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE); };
-      auto edt=[&](int id,int x,int y,int w,int h,const wchar_t* t){ HWND c=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",t,WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL|ES_NUMBER,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr); if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE); };
+      LogTZ(L"WM_CREATE диалог v=%s g_cfg %.0fx%.0f gap=%.1f border=%.1f", NESTENPACK_VERSION, g_cfg.sheetW, g_cfg.sheetH, g_cfg.gap, g_cfg.border);
+      HFONT hFont = CreateFontW(-15,0,0,0,400,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      if(!hFont) hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+      HFONT hSmall = CreateFontW(-11,0,0,0,500,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      auto lab=[&](int x,int y,int w,int h,const wchar_t* t, HFONT f){ HWND c=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|SS_LEFT,x,y,w,h,hWnd,nullptr,g_hMod,nullptr); if(f) SendMessage(c,WM_SETFONT,(WPARAM)f,TRUE); };
+      auto edt=[&](int id,int x,int y,int w,int h,const wchar_t* t){ HWND c=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",t,WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_NUMBER,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr); if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE); if(c) SendMessage(c, EM_SETCUEBANNER, TRUE, (LPARAM)L"мм"); };
       auto chk=[&](int id,int x,int y,int w,int h,const wchar_t* t){ HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr); if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE); };
       auto btn=[&](int id,int x,int y,int w,int h,const wchar_t* t,DWORD st){ HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|st,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr); if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE); };
       auto grp=[&](int x,int y,int w,int h,const wchar_t* t){ HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_GROUPBOX,x,y,w,h,hWnd,nullptr,g_hMod,nullptr); if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE); };
-      grp(8,8,250,52,L"Лист (Ш×В)");
-      lab(14,24,84,16,L"Ширина (мм):"); edt(IDC_W,100,22,60,18,std::to_wstring((int)g_cfg.sheetW).c_str());
-      lab(172,24,42,16,L"Высота:"); edt(IDC_H,216,22,60,18,std::to_wstring((int)g_cfg.sheetH).c_str());
-      grp(270,8,252,52,L"Зазоры");
-      lab(278,24,46,16,L"Зазор:"); edt(IDC_GAP,326,22,50,18,std::to_wstring((int)g_cfg.gap).c_str());
-      lab(388,24,52,16,L"Отступ:"); edt(IDC_BORDER,444,22,50,18,std::to_wstring((int)g_cfg.border).c_str());
-      grp(8,68,512,48,L"Углы поворота");
-      chk(IDC_ROT0,18,86,60,16,L"0°"); chk(IDC_ROT90,88,86,60,16,L"90°"); chk(IDC_ROT180,158,86,68,16,L"180°"); chk(IDC_ROT270,236,86,68,16,L"270°");
+      // Версия + лог-подсказка (видно что плагин обновился)
+      lab(12,6,576,14, (std::wstring(L"NestEnpack ") + NESTENPACK_VERSION + L"  \x2022  Фигурный нестинг \x2022  лог: C:\\TZ\\NestEnpack.log").c_str(), hSmall);
+      grp(12,22,280,64,L"  Лист  ");
+      lab(20,40,66,18,L"Ширина:", hFont); edt(IDC_W,92,38,84,20,std::to_wstring((int)g_cfg.sheetW).c_str());
+      lab(184,40,28,18,L"\xD7", hFont);
+      lab(206,40,60,18,L"Высота:", hFont); edt(IDC_H,270,38,84,20,std::to_wstring((int)g_cfg.sheetH).c_str());
+      lab(360,40,24,14,L"мм", hSmall);
+      grp(304,22,284,64,L"  Зазоры  ");
+      lab(314,40,56,18,L"Зазор:", hFont); edt(IDC_GAP,372,38,64,20,std::to_wstring((int)g_cfg.gap).c_str());
+      lab(442,40,56,18,L"Отступ:", hFont); edt(IDC_BORDER,502,38,64,20,std::to_wstring((int)g_cfg.border).c_str());
+      lab(572,40,18,14,L"мм", hSmall);
+      grp(12,94,576,52,L"  Поворот (автоперебор если не влезает)  ");
+      chk(IDC_ROT0,24,112,64,16,L"0\xB0"); chk(IDC_ROT90,102,112,64,16,L"90\xB0"); chk(IDC_ROT180,180,112,72,16,L"180\xB0"); chk(IDC_ROT270,260,112,72,16,L"270\xB0");
+      lab(360,112,130,16,L"(Deepnest: 4 угла)", hSmall);
+      { HWND hAll = CreateWindowExW(0,L"BUTTON",L"Все",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,508,110,56,20,hWnd,(HMENU)999,g_hMod,nullptr); SendMessage(hAll,WM_SETFONT,(WPARAM)hSmall,TRUE); }
       CheckDlgButton(hWnd,IDC_ROT0,g_cfg.allowRotate[0]?BST_CHECKED:BST_UNCHECKED);
       CheckDlgButton(hWnd,IDC_ROT90,g_cfg.allowRotate[1]?BST_CHECKED:BST_UNCHECKED);
       CheckDlgButton(hWnd,IDC_ROT180,g_cfg.allowRotate[2]?BST_CHECKED:BST_UNCHECKED);
       CheckDlgButton(hWnd,IDC_ROT270,g_cfg.allowRotate[3]?BST_CHECKED:BST_UNCHECKED);
-      lab(14,126,88,16,L"Поколений:"); edt(IDC_GEN,104,124,60,18,std::to_wstring(g_cfg.generations).c_str());
-      lab(180,126,88,16,L"Популяция:"); edt(IDC_POP,270,124,60,18,std::to_wstring(g_cfg.population).c_str());
-      lab(350,126,110,16,L"Лимит 50 дет.");
-      g_hProg=CreateWindowExW(0,PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_SMOOTH,12,156,512,16,hWnd,(HMENU)IDC_PROGRESS,g_hMod,nullptr);
+      grp(12,154,576,52,L"  Генетика  ");
+      lab(20,172,84,18,L"Поколений:", hFont); edt(IDC_GEN,110,170,70,20,std::to_wstring(g_cfg.generations).c_str());
+      lab(190,172,84,18,L"Популяция:", hFont); edt(IDC_POP,276,170,70,20,std::to_wstring(g_cfg.population).c_str());
+      lab(360,172,200,18,L"\u226450 деталей, gap/2, NFP-кэш", hSmall);
+      g_hProg=CreateWindowExW(0,PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_SMOOTH,12,216,576,16,hWnd,(HMENU)IDC_PROGRESS,g_hMod,nullptr);
       if(g_hProg) SendMessage(g_hProg,PBM_SETRANGE,0,MAKELPARAM(0,100));
-      btn(ID_START,12,184,110,28,L"Старт",BS_DEFPUSHBUTTON);
-      btn(ID_STOP,134,184,110,28,L"Стоп",BS_PUSHBUTTON);
-      btn(IDOK_DLG,410,184,114,28,L"Закрыть",BS_PUSHBUTTON);
+      lab(12,236,480,14,L"Прогресс поколений \x2014 смотри C:\\TZ\\NestEnpack.log", hSmall);
+      btn(ID_START,12,256,120,30,L"\x25B6 Старт",BS_DEFPUSHBUTTON);
+      btn(ID_STOP,142,256,100,30,L"\x25A0 Стоп",BS_PUSHBUTTON);
+      btn(1000,268,256,80,30,L"Сброс",BS_PUSHBUTTON);
+      btn(IDOK_DLG,508,256,80,30,L"Закрыть",BS_PUSHBUTTON);
+      lab(12,292,576,14,L"Выдели векторы \x2192 Старт. Копии создаются, оригиналы остаются. Лог пишется в C:\\TZ.", hSmall);
       return 0;
     }
     case WM_COMMAND: {
@@ -1148,8 +1200,10 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
         EnableWindow(GetDlgItem(hWnd,ID_START),FALSE);
         if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,0,0);
         std::vector<Part> parts;
+        LogTZ(L"Extract start");
         bool okExtract=ExtractPolygonsFromSelection(g_app,parts);
-        if(!okExtract||parts.empty()){ MessageBoxW(hWnd,L"Не выбраны объекты. Выдели векторы.",L"NestEnpack",MB_ICONINFORMATION); EnableWindow(GetDlgItem(hWnd,ID_START),TRUE); return 0; }
+        LogTZ(L"Extract done ok=%d n=%zu", (int)okExtract, parts.size());
+        if(!okExtract||parts.empty()){ LogTZ(L"Extract empty -> msg"); MessageBoxW(hWnd,L"Не выбраны объекты. Выдели векторы.",L"NestEnpack",MB_ICONINFORMATION); EnableWindow(GetDlgItem(hWnd,ID_START),TRUE); return 0; }
         std::vector<Placement> best;
         // reuse RunGenetic but with progress pumping
         {
@@ -1162,14 +1216,14 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
           std::vector<Chrom> population; population.reserve(pop); for(int i=0;i<pop;++i) population.push_back(randomChrom());
           Chrom bestCh=*std::min_element(population.begin(),population.end(),[](auto&a,auto&b){return a.fit<b.fit;});
           // Логируем начало генетики для диагностики проходов
-          { FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Genetic start: n=%d pop=%d gens=%d allowed=%zu\n", n, pop, gens, allowed.size()); fclose(lf); } }
+          LogTZ(L" Genetic start: n=%d pop=%d gens=%d allowed=%zu", n, pop, gens, allowed.size());
           for(int g=0;g<gens;++g){
             if(g_break) break;
             std::sort(population.begin(),population.end(),[](auto&a,auto&b){return a.fit<b.fit;});
             if(population[0].fit<bestCh.fit) bestCh=population[0];
             if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,(g*100)/gens,0);
             // Лог каждого поколения для диагностики компактности
-            if(g%10==0){ FILE* lf=_wfopen(L"C:\\Temp\\NestEnpack.log",L"a"); if(lf){ fwprintf(lf,L" Gen %d: best fit=%.1f placed=%zu\n", g, bestCh.fit, bestCh.plc.size()); fclose(lf); } }
+            if(g%10==0){ LogTZ(L" Gen %d: best fit=%.1f placed=%zu", g, bestCh.fit, bestCh.plc.size()); }
             MSG m; while(PeekMessage(&m,nullptr,0,0,PM_REMOVE)){ TranslateMessage(&m); DispatchMessage(&m); }
             std::vector<Chrom> next; next.push_back(population[0]); if(population.size()>1) next.push_back(population[1]);
             while((int)next.size()<pop){
@@ -1217,11 +1271,21 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
         return 0;
       }
       if(LOWORD(wp)==ID_STOP){ g_break=true; return 0; }
-      if(LOWORD(wp)==IDOK_DLG){ DestroyWindow(hWnd); return 0; }
+      if(LOWORD(wp)==999){ // "Все" — включить все повороты
+        CheckDlgButton(hWnd,IDC_ROT0,BST_CHECKED); CheckDlgButton(hWnd,IDC_ROT90,BST_CHECKED); CheckDlgButton(hWnd,IDC_ROT180,BST_CHECKED); CheckDlgButton(hWnd,IDC_ROT270,BST_CHECKED);
+        LogTZ(L"UI: нажали Все повороты"); return 0;
+      }
+      if(LOWORD(wp)==1000){ // Сброс
+        SetDlgItemTextW(hWnd, IDC_W, L"1000"); SetDlgItemTextW(hWnd, IDC_H, L"700"); SetDlgItemTextW(hWnd, IDC_GAP, L"2"); SetDlgItemTextW(hWnd, IDC_BORDER, L"5");
+        SetDlgItemTextW(hWnd, IDC_GEN, L"50"); SetDlgItemTextW(hWnd, IDC_POP, L"40");
+        CheckDlgButton(hWnd,IDC_ROT0,BST_CHECKED); CheckDlgButton(hWnd,IDC_ROT90,BST_CHECKED); CheckDlgButton(hWnd,IDC_ROT180,BST_CHECKED); CheckDlgButton(hWnd,IDC_ROT270,BST_CHECKED);
+        LogTZ(L"UI: сброс настроек"); return 0;
+      }
+      if(LOWORD(wp)==IDOK_DLG){ LogTZ(L"UI: закрыть"); DestroyWindow(hWnd); return 0; }
       break;
     }
-    case WM_CLOSE: DestroyWindow(hWnd); return 0;
-    case WM_DESTROY: if(g_hDlgWin==hWnd) g_hDlgWin=nullptr; g_hProg=nullptr; PostQuitMessage(0); return 0;
+    case WM_CLOSE: LogTZ(L"WM_CLOSE"); DestroyWindow(hWnd); return 0;
+    case WM_DESTROY: LogTZ(L"WM_DESTROY"); if(g_hDlgWin==hWnd) g_hDlgWin=nullptr; g_hProg=nullptr; PostQuitMessage(0); return 0;
   }
   return DefWindowProcW(hWnd,msg,wp,lp);
 }
@@ -1229,11 +1293,12 @@ INT_PTR ShowNestDialog(HWND owner){
   const wchar_t* cls=L"NestEnpackDlgCls";
   WNDCLASSEXW wc{}; wc.cbSize=sizeof(wc); wc.hInstance=g_hMod; wc.lpfnWndProc=NestWndProc; wc.hCursor=LoadCursor(nullptr,IDC_ARROW); wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1); wc.lpszClassName=cls;
   RegisterClassExW(&wc);
-  int ww=540, hh=300; // new larger clean window
+  int ww=600, hh=340; // v2 удобная форма 600x340 (было 540x300 кривая)
   int x=CW_USEDEFAULT, y=CW_USEDEFAULT;
   if(owner){ RECT ro; GetWindowRect(owner,&ro); x=ro.left + (ro.right-ro.left - ww)/2; y=ro.top + (ro.bottom-ro.top - hh)/2; if(x<0) x=0; if(y<0) y=0; }
   g_hDlgWin=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_TOPMOST, cls, L"NestEnpack — Фигурный нестинг", WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU, x,y,ww,hh, owner,nullptr,g_hMod,nullptr);
-  if(!g_hDlgWin) return -1;
+  LogTZ(L"ShowNestDialog create ww=%d hh=%d owner=%p hDlg=%p", ww, hh, owner, g_hDlgWin);
+  if(!g_hDlgWin){ LogTZ(L"ShowNestDialog FAILED GetLastError=%d", GetLastError()); return -1; }
   ShowWindow(g_hDlgWin,SW_SHOW);
   if(owner) EnableWindow(owner,FALSE);
   MSG m; while(GetMessage(&m,nullptr,0,0)){ if(!IsDialogMessage(g_hDlgWin,&m)){ TranslateMessage(&m); DispatchMessage(&m);} if(!g_hDlgWin) break; }
@@ -1320,6 +1385,7 @@ public:
           return S_OK; // ignore DirectEnpack etc without popup
         }
       }
+      LogTZ(L"Invoke OnPluginCommand NestEnpack g_enabled=%d", g_enabled);
       updateEnabled();
       HWND owner=nullptr;
       V win{}; if(SUCCEEDED(propGet(g_app,L"ActiveWindow",win)) && disp(win)){
@@ -1347,8 +1413,9 @@ public:
     }
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE OnLoad(IDispatch* a) override{ if(!a) return E_POINTER; if(g_app) return E_UNEXPECTED; g_app=a; g_app->AddRef(); return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnLoad(IDispatch* a) override{ LogTZ(L"OnLoad a=%p g_app was %p", a, g_app); if(!a) return E_POINTER; if(g_app) return E_UNEXPECTED; g_app=a; g_app->AddRef(); LogTZ(L"OnLoad done g_app=%p", g_app); return S_OK; }
   HRESULT STDMETHODCALLTYPE StartSession() override{
+    LogTZ(L"StartSession g_app=%p advised=%d ver=%s", g_app, (int)g_advised, NESTENPACK_VERSION);
     if(!g_app||g_advised) return E_UNEXPECTED;
     try{
       HMODULE pin; if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(g_hMod),&pin)) return E_FAIL;
@@ -1411,4 +1478,4 @@ public:
 } g_plugin;
 
 extern "C" __declspec(dllexport) int WINAPI AttachPlugin(void** out){ if(!out) return 0; *out=static_cast<VGPlugin*>(&g_plugin); return 256; }
-BOOL WINAPI DllMain(HINSTANCE h,DWORD r,LPVOID){ if(r==DLL_PROCESS_ATTACH){ g_hMod=h; DisableThreadLibraryCalls(h);} return TRUE; }
+BOOL WINAPI DllMain(HINSTANCE h,DWORD r,LPVOID){ if(r==DLL_PROCESS_ATTACH){ g_hMod=h; DisableThreadLibraryCalls(h); LogTZ(L"DllMain ATTACH h=%p ver=%s", h, NESTENPACK_VERSION); } else if(r==DLL_PROCESS_DETACH){ LogTZ(L"DllMain DETACH"); } return TRUE; }

@@ -27,7 +27,7 @@
 #include "clipper2/clipper.minkowski.h"
 #include "clipper2/clipper.offset.h"
 
-#define NESTENPACK_VERSION L"2025.12.10-v2 TZ-лог + удобная форма"
+#define NESTENPACK_VERSION L"2025.12.10-v3 лог + фикс 0/1 + антикраш"
 // Логгер в C:\\TZ как попросил пользователь + фолбэк в C:\\Temp
 #include <cstdarg>
 #include <ctime>
@@ -487,6 +487,7 @@ bool ExtractPolygonsFromSelection(IDispatch* app, std::vector<Part>& out){
     VariantClear(&outX); VariantClear(&outY);
   }
   long cnt=cntV.v.lVal; if(cnt<=0) return false;
+  LogTZ(L"Extract: cnt=%d origin=%.1f,%.1f", cnt, g_origin.x, g_origin.y);
   for(long i=1;i<=cnt && i<=200; ++i){
     VARIANT idx{}; idx.vt=VT_I4; idx.lVal=i;
     V shapeV; if(FAILED(callDisp(pRange,L"Item",DISPATCH_PROPERTYGET,&idx,1,&shapeV.v))) continue;
@@ -498,8 +499,13 @@ bool ExtractPolygonsFromSelection(IDispatch* app, std::vector<Part>& out){
     getDouble(sh,L"PositionX",x); getDouble(sh,L"PositionY",y);
     if(w<=1e-6 || h<=1e-6){ w=100; h=50; }
     pt.w=w; pt.h=h; pt.origX=x; pt.origY=y;
-    Path64 truePoly; if(TryExtractTruePoly(sh, truePoly) && truePoly.size()>=3){ pt.poly=truePoly; Rect64 rc=GetBounds(truePoly); pt.w=(rc.right-rc.left)/1000.0; pt.h=(rc.bottom-rc.top)/1000.0; }
-    else { int64_t iw=(int64_t)(w*1000), ih=(int64_t)(h*1000); if(iw<1000) iw=1000; if(ih<1000) ih=1000; pt.poly = Path64{ Point64((int64_t)0,(int64_t)0), Point64(iw,(int64_t)0), Point64(iw,ih), Point64((int64_t)0,ih) }; }
+    Path64 truePoly; if(TryExtractTruePoly(sh, truePoly) && truePoly.size()>=3){ 
+      Rect64 rc0=GetBounds(truePoly);
+      // нормализуем к 0,0 чтобы NestBottomLeft работал с локальными координатами (как в Deepnest)
+      for(auto &ppt: truePoly){ ppt.x-=rc0.left; ppt.y-=rc0.top; }
+      pt.poly=truePoly; Rect64 rc=GetBounds(truePoly); pt.w=(rc.right-rc.left)/1000.0; pt.h=(rc.bottom-rc.top)/1000.0; 
+      LogTZ(L" Part %d: truePoly sz=%zu w=%.1f h=%.1f orig %.1f,%.1f normed %d,%d", pt.idx, pt.poly.size(), pt.w, pt.h, pt.origX, pt.origY, (int)rc0.left, (int)rc0.top); }
+    else { int64_t iw=(int64_t)(w*1000), ih=(int64_t)(h*1000); if(iw<1000) iw=1000; if(ih<1000) ih=1000; pt.poly = Path64{ Point64((int64_t)0,(int64_t)0), Point64(iw,(int64_t)0), Point64(iw,ih), Point64((int64_t)0,ih) }; LogTZ(L" Part %d: bbox fallback w=%.1f h=%.1f orig %.1f,%.1f sz=%zu", pt.idx, pt.w, pt.h, pt.origX, pt.origY, pt.poly.size()); }
     out.push_back(pt);
   }
   return !out.empty();
@@ -531,19 +537,18 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
       double ang = allowed[tryIdx];
       Path64 rotPoly = pr.poly;
       if(ang!=0){
-        // Deepnest: rotate about origin (0,0), затем нормализуем к 0,0 — pivot не критичен, нормализация убирает сдвиг
         Point64 piv(0,0);
-        // используем центроид как pivot для естественности, но сразу нормализуем — результат одинаков после нормализации
-        // оставим вращение вокруг (0,0) для точного соответствия Deepnest
         rotPoly = RotatePath(rotPoly, ang, piv);
-        Rect64 rc = GetBounds(rotPoly);
-        for(auto &pt: rotPoly){ pt.x-=rc.left; pt.y-=rc.top; }
       }
+      // всегда нормализуем к 0,0 — иначе 0° остаётся в абсолютных координатах документа и не влезает в лист (баг 0/1)
+      { Rect64 rn = GetBounds(rotPoly); for(auto &ppt: rotPoly){ ppt.x-=rn.left; ppt.y-=rn.top; } }
       double w=0,h=0;
       { Rect64 rc = GetBounds(rotPoly); w=(rc.right-rc.left)/1000.0; h=(rc.bottom-rc.top)/1000.0; }
       double availW = cfg.sheetW - 2*cfg.border;
       double availH = cfg.sheetH - 2*cfg.border;
+      LogTZ(L"  Try part %d/%d ang=%.0f w=%.1f h=%.1f avail %.1fx%.1f border=%.1f", (int)oi, (int)order.size(), ang, w, h, availW, availH, cfg.border);
       if(w > availW + 1e-6 || h > availH + 1e-6){
+        LogTZ(L"   -> skip: too large for sheet (w>availW or h>availH)");
         continue;
       }
     // generate candidates: product + NFP vertices for tighter interlock
@@ -595,6 +600,7 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
     // deduplicate with tolerance 0.1mm
     std::vector<PointD> uniq; uniq.reserve(cand.size());
     for(auto &c: cand){ bool dup=false; for(auto &u: uniq) if(std::fabs(u.x-c.x)<0.05 && std::fabs(u.y-c.y)<0.05){dup=true;break;} if(!dup) uniq.push_back(c); }
+    LogTZ(L"   cand raw=%zu uniq=%zu placed=%zu for ang=%.0f", cand.size(), uniq.size(), placed.size(), ang);
       bool placedOk=false; Placement best{}; best.partIdx=pi; best.w=w; best.h=h; best.angle=ang;
       for(auto &c: uniq){
         double x=c.x, y=c.y;
@@ -608,8 +614,9 @@ bool NestBottomLeft(const std::vector<Part>& partsIn, const std::vector<int>& or
         if(candPaths.empty()) candPaths = Paths64{candAbs};
         bool coll=false;
         for(auto &pAbs: placedAbsPaths){ if(pAbs.empty()) continue; if(PathsIntersect(pAbs, candPaths)) { coll=true; break; } }
-        if(!coll){ best = Placement{pi,x,y,ang,w,h}; placedOk=true; break; }
+        if(!coll){ best = Placement{pi,x,y,ang,w,h}; placedOk=true; LogTZ(L"   -> placed at %.1f,%.1f ang=%.0f", x,y,ang); break; }
       }
+      if(!placedOk) LogTZ(L"   -> not placed for ang=%.0f uniq tried %zu (border %.1f sheet %.1fx%.1f)", ang, uniq.size(), cfg.border, cfg.sheetW, cfg.sheetH);
       if(placedOk){
         partPlaced = true;
         bestForPart = best;
@@ -1175,10 +1182,10 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
       g_hProg=CreateWindowExW(0,PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_SMOOTH,12,216,576,16,hWnd,(HMENU)IDC_PROGRESS,g_hMod,nullptr);
       if(g_hProg) SendMessage(g_hProg,PBM_SETRANGE,0,MAKELPARAM(0,100));
       lab(12,236,480,14,L"Прогресс поколений \x2014 смотри C:\\TZ\\NestEnpack.log", hSmall);
-      btn(ID_START,12,256,120,30,L"\x25B6 Старт",BS_DEFPUSHBUTTON);
-      btn(ID_STOP,142,256,100,30,L"\x25A0 Стоп",BS_PUSHBUTTON);
-      btn(1000,268,256,80,30,L"Сброс",BS_PUSHBUTTON);
-      btn(IDOK_DLG,508,256,80,30,L"Закрыть",BS_PUSHBUTTON);
+      btn(ID_START,12,256,180,32,L"\x25B6  Старт",BS_DEFPUSHBUTTON);
+      btn(ID_STOP,200,256,100,32,L"\x25A0 Стоп",BS_PUSHBUTTON);
+      // Сброс убран — не нужен, настройки по умолчанию 1000x700/2/5 уже удобные, пользователь правит поля вручную
+      btn(IDOK_DLG,496,256,92,32,L"Закрыть",BS_PUSHBUTTON);
       lab(12,292,576,14,L"Выдели векторы \x2192 Старт. Копии создаются, оригиналы остаются. Лог пишется в C:\\TZ.", hSmall);
       return 0;
     }
@@ -1234,8 +1241,15 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
           }
           best=bestCh.plc; if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,100,0);
         }
-        if(best.empty()){ // Лист < деталей — как в DirectEnpack просто уводим все вправо, не считаем ошибкой
-          // Всё равно вызовем ApplyPlacements чтобы увести неразмещённые вправо
+        if(best.empty()){
+          LogTZ(L"Gen result empty (0 placed) -> move unpacked to right");
+          // Важно: не делать EndCommandGroup без Begin — Corel падает. Делаем Begin/End пару даже для пустого
+          {
+            V docV; if(SUCCEEDED(propGet(g_app,L"ActiveDocument",docV)) && disp(docV)){
+              V nm; nm.v.vt=VT_BSTR; nm.v.bstrVal=SysAllocString(L"NestEnpack-empty");
+              callDisp(disp(docV),L"BeginCommandGroup",DISPATCH_METHOD,&nm.v,1,nullptr); VariantClear(&nm.v);
+            }
+          }
           ApplyPlacements(g_app,parts,best,false);
           {
             V docV; if(SUCCEEDED(propGet(g_app,L"ActiveDocument",docV)) && disp(docV)){

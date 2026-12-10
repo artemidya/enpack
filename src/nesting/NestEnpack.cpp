@@ -933,7 +933,9 @@ std::vector<BYTE> BuildDialogTemplate(){
   pushW(0); // menu none
   pushW(0); // class default
   pushStr(L"NestEnpack");
-  pushW(9); pushW(FW_NORMAL); pushW(0); pushW(DEFAULT_CHARSET);
+  pushW(9); pushW(FW_NORMAL);
+  // italic + charset are BYTEs per DLGTEMPLATEEX spec
+  *p++ = 0; *p++ = (BYTE)DEFAULT_CHARSET;
   pushStr(L"Tahoma");
   auto addItem=[&](DWORD style,DWORD ex,short x,short y,short cx,short cy,WORD id, WORD clsAtom, const std::wstring& title){
     alignD();
@@ -952,12 +954,12 @@ std::vector<BYTE> BuildDialogTemplate(){
   // Копируем расположение DirectEnpack точь-в-точь
   // STATIC с тремя подписями (Ширина / Высота / Отступ=Зазор)
   // В оригинале EDIT_CAPTIONS = Ширина\nВысота\nОтступ, мы делаем 3 отдельных STATIC для читаемости, но координаты те же
-  addItem(WS_CHILD|WS_VISIBLE|SS_LEFT,0,2,2,30,40, 0, 0x0082, L"\0428\0438\0440\0438\043D\0430\000D\000A\000D\000A\0412\044B\0441\043E\0442\0430\000D\000A\000D\000A\041E\0442\0441\0442\0443\043F");
+  addItem(WS_CHILD|WS_VISIBLE|SS_LEFT,0,2,2,30,40, 0, 0x0082, L"Ширина\r\n\r\nВысота\r\n\r\nОтступ");
   addItem(WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER|ES_LEFT|WS_TABSTOP,0,36,1,25,12, 1, 0x0081, L"1000");
   addItem(WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER|ES_LEFT|WS_TABSTOP,0,36,16,25,12, 2, 0x0081, L"700");
   addItem(WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER|ES_LEFT|WS_TABSTOP,0,36,32,25,12, 3, 0x0081, L"2");
-  addItem(WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|WS_TABSTOP,0,67,1,62,12, 4, 0x0080, L"\041F\0435\0440\0435\043C\0435\0448\0430\0442\044C");
-  addItem(WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|WS_TABSTOP,0,67,16,62,12, 5, 0x0080, L"\0420\0430\043C\043A\0430");
+  addItem(WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|WS_TABSTOP,0,67,1,62,12, 4, 0x0080, L"Перемешать");
+  addItem(WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|WS_TABSTOP,0,67,16,62,12, 5, 0x0080, L"Рамка");
   addItem(WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON|WS_TABSTOP,0,70,33,50,11, 6, 0x0080, L"&OK");
   addItem(WS_CHILD|WS_VISIBLE,0,2,48,128,10, 7, 0xFFFF, L""); // прогресс, класс подменим в WM_INITDIALOG
   buf.resize(p - buf.data());
@@ -1148,14 +1150,15 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
 }
 
 INT_PTR ShowNestDialog(HWND owner){
-  // Точная копия DirectEnpack: DialogBoxIndirectParamW с MainDlg 132x60, модально, владелец CorelWndHandle
   LogTZ(L"ShowNestDialog DirectEnpack-style owner=%p ver=%s", owner, NESTENPACK_VERSION);
   g_dlgTpl = BuildDialogTemplate();
   if(g_dlgTpl.empty()){ LogTZ(L"ShowNestDialog BuildDialogTemplate empty"); return -1; }
-  // Получаем Handle Corel окна для центрирования как в DirectEnpack: owner уже есть
+  LogTZ(L" dlg tpl size=%zu", g_dlgTpl.size());
   HWND actualOwner = owner;
   INT_PTR ret = DialogBoxIndirectParamW(g_hMod, (LPCDLGTEMPLATEW)g_dlgTpl.data(), actualOwner, DialogFunc, 0);
-  LogTZ(L"ShowNestDialog DialogBoxIndirectParam ret=%d", (int)ret);
+  DWORD err = GetLastError();
+  LogTZ(L"ShowNestDialog DialogBoxIndirectParam ret=%d err=%d", (int)ret, (int)err);
+  if(ret==-1) LogTZ(L" DialogBoxIndirect failed err=%d", (int)err);
   return ret;
 }
 

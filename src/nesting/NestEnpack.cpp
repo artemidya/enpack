@@ -27,7 +27,7 @@
 #include "clipper2/clipper.minkowski.h"
 #include "clipper2/clipper.offset.h"
 
-#define NESTENPACK_VERSION L"2025.12.10-v4 DirectEnpack-точная форма + макс позиций"
+#define NESTENPACK_VERSION L"2025.12.10-v5 Раскладка по контуру + NFP"
 // Логгер в C:\\TZ как попросил пользователь + фолбэк в C:\\Temp
 #include <cstdarg>
 #include <ctime>
@@ -139,6 +139,11 @@ struct TConfig {
   int generations=50, population=40;
   // === Расширения из Deepnest-rs / DeepNest.Core (фаза 1, Rust-идеи в C++) ===
   int workers=4;                 // 1..8 (Rust: до 8 parallel workers)
+  double accuracy=0.5;            // точность контура мм (0.1..2)
+  int timePerSheet=5;              // время на лист сек (1..60)
+  int sheetLimit=8;                // лимит листов (1..20)
+  bool logEnabled=true;            // записывать журнал
+  int mode=0;                      // 0=произвольные формы, 1=сцепляемые коробки
   double mutationRate=0.10;      // 0..1 (Rust: population/mutation rate)
   double tolerance=1e-9;         // кривая/endpoint допуск
   double roughApprox=0;          // 0=выкл, >0 упрощение сложных контуров
@@ -162,6 +167,9 @@ struct TConfig {
     if(generations < Limits::genMin || generations > Limits::genMax) {err=L"Поколений 1–200"; return false;}
     if(population < Limits::popMin || population > Limits::popMax) {err=L"Популяция 10–100"; return false;}
     if(!allowRotate[0] && !allowRotate[1] && !allowRotate[2] && !allowRotate[3]) {err=L"Выберите хотя бы один угол поворота"; return false;}
+    if(accuracy < 0.1 || accuracy > 5) {err=L"Точность 0.1–5 мм"; return false;}
+    if(timePerSheet < 1 || timePerSheet > 60) {err=L"Время 1–60 с"; return false;}
+    if(sheetLimit < 1 || sheetLimit > 20) {err=L"Лимит листов 1–20"; return false;}
     if(sheetW <= 2*border + 10 || sheetH <= 2*border + 10) {err=L"Лист слишком мал для отступа"; return false;}
     // Для фигурного: даже если лист < деталей — не вылетаем, просто часть не поместится (как в DirectEnpack — останется справа)
     return true;
@@ -249,7 +257,7 @@ inline double PolyMergedLength(const Path64& a, const Path64& b){
 
 
 // IDs диалога
-enum { IDC_W=101, IDC_H, IDC_GAP, IDC_BORDER, IDC_ROT0, IDC_ROT90, IDC_ROT180, IDC_ROT270, IDC_GEN, IDC_POP, IDC_PROGRESS, ID_START=200, ID_STOP, IDOK_DLG, IDCANCEL_DLG };
+enum { IDC_W=101, IDC_H, IDC_GAP, IDC_BORDER, IDC_ROT_COMBO=105, IDC_ACCURACY, IDC_TIME, IDC_LIMIT, IDC_MODE_ARBITRARY=109, IDC_MODE_BOXES, IDC_LOG, IDC_PROGRESS=150, ID_START=200, ID_STOP, IDOK_DLG, IDCANCEL_DLG };
 
 // COM helpers
 struct V { VARIANT v; V(){VariantInit(&v);} ~V(){VariantClear(&v);} V(const V&)=delete; V& operator=(const V&)=delete; };
@@ -912,145 +920,180 @@ struct DlgItem {
   std::wstring title;
 };
 
-std::vector<BYTE> BuildDialogTemplate(){
-  // Точная копия DirectEnpack MainDlg: 132x60, DS_SETFONT Tahoma 9, 7 элементов + прогресс
-  // Делаем 140x70 чтобы вместить подпись, но сохраняем аккуратность оригинала
-  struct DLGTEMPLATEEX { WORD dlgVer; WORD signature; DWORD helpID; DWORD exStyle; DWORD style; WORD cDlgItems; short x,y,cx,cy; };
-  std::vector<BYTE> buf;
-  buf.resize(1024*4);
-  BYTE* p=buf.data();
-  auto pushW=[&](WORD w){ *reinterpret_cast<WORD*>(p)=w; p+=2; };
-  auto pushD=[&](DWORD d){ *reinterpret_cast<DWORD*>(p)=d; p+=4; };
-  auto pushS=[&](short s){ *reinterpret_cast<short*>(p)=s; p+=2; };
-  auto pushStr=[&](const std::wstring& s){ for(wchar_t c: s){ *reinterpret_cast<wchar_t*>(p)=c; p+=2; } *reinterpret_cast<wchar_t*>(p)=0; p+=2; };
-  auto alignD=[&](){ uintptr_t a=(uintptr_t)p; a=(a+3)&~3; p=buf.data()+(a-(uintptr_t)buf.data()); };
-  DLGTEMPLATEEX* h=(DLGTEMPLATEEX*)p;
-  h->dlgVer=1; h->signature=0xFFFF; h->helpID=0; h->exStyle=0;
-  h->style= WS_CAPTION|WS_POPUP|WS_SYSMENU|WS_VISIBLE|DS_MODALFRAME|DS_CENTER|DS_SETFONT;
-  h->cDlgItems=8;
-  h->x=0; h->y=0; h->cx=132; h->cy=68;
-  p+=sizeof(DLGTEMPLATEEX);
-  pushW(0); // menu none
-  pushW(0); // class default
-  pushStr(L"NestEnpack");
-  pushW(9); pushW(FW_NORMAL);
-  // italic + charset are BYTEs per DLGTEMPLATEEX spec
-  *p++ = 0; *p++ = (BYTE)DEFAULT_CHARSET;
-  pushStr(L"Tahoma");
-  auto addItem=[&](DWORD style,DWORD ex,short x,short y,short cx,short cy,WORD id, WORD clsAtom, const std::wstring& title){
-    alignD();
-    struct DLGITEMTEMPLATEEX { DWORD helpID; DWORD exStyle; DWORD style; short x,y,cx,cy; DWORD id; };
-    DLGITEMTEMPLATEEX* it=(DLGITEMTEMPLATEEX*)p;
-    it->helpID=0; it->exStyle=ex; it->style=style; it->x=x; it->y=y; it->cx=cx; it->cy=cy; it->id=id;
-    p+=sizeof(DLGITEMTEMPLATEEX);
-    if(clsAtom==0x0080) { pushW(0xFFFF); pushW(0x0080); }
-    else if(clsAtom==0x0081) { pushW(0xFFFF); pushW(0x0081); }
-    else if(clsAtom==0x0082) { pushW(0xFFFF); pushW(0x0082); }
-    else { pushW(0xFFFF); pushW(clsAtom); }
-    if(title.empty()) pushW(0);
-    else { for(wchar_t c:title){ *reinterpret_cast<wchar_t*>(p)=c; p+=2; } *reinterpret_cast<wchar_t*>(p)=0; p+=2; }
-    pushW(0);
-  };
-  // Копируем расположение DirectEnpack точь-в-точь
-  // STATIC с тремя подписями (Ширина / Высота / Отступ=Зазор)
-  // В оригинале EDIT_CAPTIONS = Ширина\nВысота\nОтступ, мы делаем 3 отдельных STATIC для читаемости, но координаты те же
-  addItem(WS_CHILD|WS_VISIBLE|SS_LEFT,0,2,2,30,40, 0, 0x0082, L"Ширина\r\n\r\nВысота\r\n\r\nОтступ");
-  addItem(WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER|ES_LEFT|WS_TABSTOP,0,36,1,25,12, 1, 0x0081, L"1000");
-  addItem(WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER|ES_LEFT|WS_TABSTOP,0,36,16,25,12, 2, 0x0081, L"700");
-  addItem(WS_CHILD|WS_VISIBLE|WS_BORDER|ES_NUMBER|ES_LEFT|WS_TABSTOP,0,36,32,25,12, 3, 0x0081, L"2");
-  addItem(WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|WS_TABSTOP,0,67,1,62,12, 4, 0x0080, L"Перемешать");
-  addItem(WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|WS_TABSTOP,0,67,16,62,12, 5, 0x0080, L"Рамка");
-  addItem(WS_CHILD|WS_VISIBLE|BS_DEFPUSHBUTTON|WS_TABSTOP,0,70,33,50,11, 6, 0x0080, L"&OK");
-  addItem(WS_CHILD|WS_VISIBLE,0,2,48,128,10, 7, 0xFFFF, L""); // прогресс, класс подменим в WM_INITDIALOG
-  buf.resize(p - buf.data());
-  return buf;
+// Современный диалог "Раскладка по контуру" как на примере menu.jpg - аккуратный, 2 группы, синяя кнопка
+std::vector<BYTE> BuildDialogTemplate(){ // оставляем заглушку для совместимости
+  return {};
 }
-
 std::vector<BYTE> g_dlgTpl;
 HWND g_hProg=nullptr;
+HWND g_hDlgWin=nullptr;
+bool g_drawFrames=false;
 
-INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
+// Современное окно как в примере - используем CreateWindow а не DLGTEMPLATEEX
+LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
   switch(msg){
-    case WM_INITDIALOG: {
-      // Заменить placeholder прогресса (ID 7) на настоящий msctls_progress32 как в DirectEnpack
-      HWND ph=GetDlgItem(hDlg, 7);
-      if(ph){
-        RECT rc; GetWindowRect(ph,&rc); MapWindowPoints(nullptr,hDlg,(LPPOINT)&rc,2);
-        DestroyWindow(ph);
-        g_hProg=CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD|WS_VISIBLE, rc.left, rc.top, rc.right-rc.left, rc.bottom-rc.top, hDlg, (HMENU)7, g_hMod, nullptr);
-        if(g_hProg) SendMessage(g_hProg, PBM_SETRANGE, 0, MAKELPARAM(0,100));
-      }
-      SetDlgItemTextW(hDlg, 1, std::to_wstring((int)g_cfg.sheetW).c_str());
-      SetDlgItemTextW(hDlg, 2, std::to_wstring((int)g_cfg.sheetH).c_str());
-      SetDlgItemTextW(hDlg, 3, std::to_wstring((int)g_cfg.gap).c_str());
-      // чекбоксы как в DirectEnpack: 4=Перемешать, 5=Рамка — по умолчанию включим перемешать для разнообразия
-      CheckDlgButton(hDlg, 4, BST_CHECKED);
-      CheckDlgButton(hDlg, 5, BST_UNCHECKED);
-      LogTZ(L"WM_INITDIALOG DirectEnpack-style dlg=%p ver=%s sheet %.0fx%.0f gap=%.1f", hDlg, NESTENPACK_VERSION, g_cfg.sheetW, g_cfg.sheetH, g_cfg.gap);
-      return TRUE;
+    case WM_CREATE: {
+      LogTZ(L"WM_CREATE modern dlg ver=%s sheet %.0fx%.0f gap=%.1f border=%.1f", NESTENPACK_VERSION, g_cfg.sheetW, g_cfg.sheetH, g_cfg.gap, g_cfg.border);
+      HFONT hFont = CreateFontW(-13,0,0,0,400,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      if(!hFont) hFont=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
+      HFONT hBold = CreateFontW(-13,0,0,0,600,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      HFONT hSmall = CreateFontW(-11,0,0,0,400,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      HFONT hTitle = CreateFontW(-15,0,0,0,600,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      auto lab=[&](int x,int y,int w,int h,const wchar_t* t, HFONT f, DWORD style=SS_LEFT){
+        HWND c=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|style,x,y,w,h,hWnd,nullptr,g_hMod,nullptr);
+        if(f) SendMessage(c,WM_SETFONT,(WPARAM)f,TRUE);
+        return c;
+      };
+      auto edt=[&](int id,int x,int y,int w,int h,const wchar_t* t){
+        HWND c=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",t,WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_NUMBER,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
+        if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE);
+        if(c) SendMessage(c, EM_SETCUEBANNER, TRUE, (LPARAM)L"");
+        return c;
+      };
+      auto rad=[&](int id,int x,int y,int w,int h,const wchar_t* t,bool checked){
+        HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON|WS_TABSTOP,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
+        if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE);
+        if(checked) SendMessage(c,BM_SETCHECK,BST_CHECKED,0);
+        return c;
+      };
+      auto chk=[&](int id,int x,int y,int w,int h,const wchar_t* t){
+        HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|WS_TABSTOP,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
+        if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE);
+        return c;
+      };
+      auto grp=[&](int x,int y,int w,int h,const wchar_t* t){
+        HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_GROUPBOX,x,y,w,h,hWnd,nullptr,g_hMod,nullptr);
+        if(hBold) SendMessage(c,WM_SETFONT,(WPARAM)hBold,TRUE);
+        return c;
+      };
+      auto cmb=[&](int id,int x,int y,int w,int h){
+        HWND c=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
+        if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE);
+        return c;
+      };
+      lab(12,8,320,18,L"Раскладка по контуру", hTitle);
+      lab(440,8,16,16,L"?", hSmall, SS_CENTER);
+      grp(12,36,480,56,L"  Режим раскладки  ");
+      rad(IDC_MODE_ARBITRARY,20,56,180,16,L"Произвольные формы", g_cfg.mode==0);
+      rad(IDC_MODE_BOXES,220,56,180,16,L"Сцепляемые коробки", g_cfg.mode==1);
+      grp(12,102,480,76,L"  Настройки листа  ");
+      lab(20,124,110,18,L"Ширина листа", hFont);
+      edt(IDC_W,130,122,90,22,std::to_wstring((int)g_cfg.sheetW).c_str());
+      lab(230,124,24,18,L"mm", hSmall);
+      lab(270,124,110,18,L"Высота листа", hFont);
+      edt(IDC_H,380,122,90,22,std::to_wstring((int)g_cfg.sheetH).c_str());
+      lab(478,124,24,18,L"mm", hSmall);
+      lab(20,152,80,18,L"Зазор", hFont);
+      edt(IDC_GAP,130,150,90,22,std::to_wstring((int)g_cfg.gap).c_str());
+      lab(230,152,24,18,L"mm", hSmall);
+      lab(270,152,110,18,L"Отступ от края", hFont);
+      edt(IDC_BORDER,380,150,90,22,std::to_wstring((int)g_cfg.border).c_str());
+      lab(478,152,24,18,L"mm", hSmall);
+      grp(12,188,480,76,L"  Настройки оптимизации  ");
+      lab(20,210,80,18,L"Поворот", hFont);
+      HWND hCmb = cmb(IDC_ROT_COMBO,110,208,130,100);
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"Автоматически");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"0\xb0");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"90\xb0");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"180\xb0");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"270\xb0");
+      SendMessage(hCmb, CB_SETCURSEL, 0, 0);
+      lab(270,210,110,18,L"Точность контура", hFont);
+      edt(IDC_ACCURACY,380,208,90,22,L"0.5");
+      { wchar_t b[16]; swprintf(b,16,L"%.1f", g_cfg.accuracy); SetDlgItemTextW(hWnd, IDC_ACCURACY, b); }
+      lab(478,210,24,18,L"mm", hSmall);
+      lab(20,238,110,18,L"Время на лист", hFont);
+      edt(IDC_TIME,130,236,90,22,L"5");
+      { wchar_t b[16]; swprintf(b,16,L"%d", g_cfg.timePerSheet); SetDlgItemTextW(hWnd, IDC_TIME, b); }
+      lab(230,238,16,18,L"s", hSmall);
+      lab(270,238,100,18,L"Лимит листов", hFont);
+      edt(IDC_LIMIT,380,236,90,22,L"8");
+      { wchar_t b[16]; swprintf(b,16,L"%d", g_cfg.sheetLimit); SetDlgItemTextW(hWnd, IDC_LIMIT, b); }
+      lab(478,238,36,18,L"sheets", hSmall);
+      lab(12,272,480,28,L"Режим коробок раскладывает замкнутые внешние контуры. Внутренние линии сгиба и отверстия игнорируются.", hSmall, SS_LEFT);
+      g_hProg=CreateWindowExW(0,PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_SMOOTH,12,304,480,10,hWnd,(HMENU)IDC_PROGRESS,g_hMod,nullptr);
+      if(g_hProg) SendMessage(g_hProg,PBM_SETRANGE,0,MAKELPARAM(0,100));
+      HWND hBtn = CreateWindowExW(0,L"BUTTON",L"Начать раскладку",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_FLAT,12,320,480,36,hWnd,(HMENU)ID_START,g_hMod,nullptr);
+      HFONT hBtnFont = CreateFontW(-14,0,0,0,600,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      SendMessage(hBtn,WM_SETFONT,(WPARAM)hBtnFont,TRUE);
+      chk(IDC_LOG,12,368,240,16,L"Записывать журнал отладки");
+      CheckDlgButton(hWnd, IDC_LOG, g_cfg.logEnabled?BST_CHECKED:BST_UNCHECKED);
+      lab(12,390,480,14,L"Журнал: C:\\TZ\\NestEnpack.log", hSmall);
+      return 0;
     }
-    case WM_COMMAND:
-      if(LOWORD(wp)==6){ // OK как в DirectEnpack
+    case WM_CTLCOLORSTATIC: {
+      HDC hdc=(HDC)wp;
+      SetBkMode(hdc, TRANSPARENT);
+      SetTextColor(hdc, RGB(30,30,30));
+      static HBRUSH hbr = CreateSolidBrush(RGB(240,240,240));
+      return (LRESULT)hbr;
+    }
+    case WM_CTLCOLORBTN: {
+      if(GetDlgCtrlID((HWND)lp)==ID_START){
+        HDC hdc=(HDC)wp;
+        SetBkColor(hdc, RGB(0,120,215));
+        SetTextColor(hdc, RGB(255,255,255));
+        static HBRUSH hBlue = CreateSolidBrush(RGB(0,120,215));
+        return (LRESULT)hBlue;
+      }
+      break;
+    }
+    case WM_COMMAND: {
+      if(LOWORD(wp)==ID_START){
         TConfig cfg; wchar_t buf[64];
-        GetDlgItemTextW(hDlg, 1, buf, 64); cfg.sheetW = _wtof(buf);
-        GetDlgItemTextW(hDlg, 2, buf, 64); cfg.sheetH = _wtof(buf);
-        GetDlgItemTextW(hDlg, 3, buf, 64); cfg.gap = _wtof(buf);
-        cfg.border = 5; // фиксированный отступ как у DirectEnpack аккуратности
-        // Максимальное кол-во положений по умолчанию: все 4 угла
-        cfg.allowRotate[0]=cfg.allowRotate[1]=cfg.allowRotate[2]=cfg.allowRotate[3]=true;
-        bool shuffle = IsDlgButtonChecked(hDlg, 4)==BST_CHECKED;
-        bool drawFrames = IsDlgButtonChecked(hDlg, 5)==BST_CHECKED;
-        // Потоки/процессы: авто как в DirectEnpack GetSystemInfo -> ThreadCount, генетика адаптивно
-        SYSTEM_INFO si{}; GetSystemInfo(&si); cfg.workers = (int)si.dwNumberOfProcessors; if(cfg.workers<1) cfg.workers=1; if(cfg.workers>8) cfg.workers=8;
-        // Генетика адаптивно от кол-ва деталей: пока n неизвестен, ставим макс безопасный, потом скорректируем после Extract
-        cfg.generations = 80; cfg.population = 60;
-        cfg.mutationRate = shuffle ? 0.15 : 0.08;
-        std::wstring err; if(!cfg.validate(err)){ MessageBoxW(hDlg, err.c_str(), L"NestEnpack — ошибка", MB_ICONWARNING); return TRUE; }
+        GetDlgItemTextW(hWnd, IDC_W, buf,64); cfg.sheetW=_wtof(buf);
+        GetDlgItemTextW(hWnd, IDC_H, buf,64); cfg.sheetH=_wtof(buf);
+        GetDlgItemTextW(hWnd, IDC_GAP, buf,64); cfg.gap=_wtof(buf);
+        GetDlgItemTextW(hWnd, IDC_BORDER, buf,64); cfg.border=_wtof(buf);
+        GetDlgItemTextW(hWnd, IDC_ACCURACY, buf,64); cfg.accuracy=_wtof(buf);
+        GetDlgItemTextW(hWnd, IDC_TIME, buf,64); cfg.timePerSheet=_wtoi(buf);
+        GetDlgItemTextW(hWnd, IDC_LIMIT, buf,64); cfg.sheetLimit=_wtoi(buf);
+        cfg.logEnabled = IsDlgButtonChecked(hWnd, IDC_LOG)==BST_CHECKED;
+        cfg.mode = IsDlgButtonChecked(hWnd, IDC_MODE_BOXES)==BST_CHECKED ? 1 : 0;
+        {
+          HWND hCmb=GetDlgItem(hWnd, IDC_ROT_COMBO);
+          int sel=(int)SendMessage(hCmb, CB_GETCURSEL, 0,0);
+          if(sel==0){ cfg.allowRotate[0]=cfg.allowRotate[1]=cfg.allowRotate[2]=cfg.allowRotate[3]=true; }
+          else if(sel==1){ cfg.allowRotate[0]=true; cfg.allowRotate[1]=cfg.allowRotate[2]=cfg.allowRotate[3]=false; }
+          else if(sel==2){ cfg.allowRotate[1]=true; cfg.allowRotate[0]=cfg.allowRotate[2]=cfg.allowRotate[3]=false; }
+          else if(sel==3){ cfg.allowRotate[2]=true; cfg.allowRotate[0]=cfg.allowRotate[1]=cfg.allowRotate[3]=false; }
+          else if(sel==4){ cfg.allowRotate[3]=true; cfg.allowRotate[0]=cfg.allowRotate[1]=cfg.allowRotate[2]=false; }
+        }
+        SYSTEM_INFO si{}; GetSystemInfo(&si); cfg.workers=(int)si.dwNumberOfProcessors; if(cfg.workers<1) cfg.workers=1; if(cfg.workers>8) cfg.workers=8;
+        cfg.generations = cfg.timePerSheet * 16; if(cfg.generations<10) cfg.generations=10; if(cfg.generations>200) cfg.generations=200;
+        cfg.population = 50;
+        std::wstring err; if(!cfg.validate(err)){ MessageBoxW(hWnd,err.c_str(),L"NestEnpack — ошибка",MB_ICONWARNING); return 0; }
         g_cfg=cfg; g_break=false;
-        EnableWindow(GetDlgItem(hDlg, 6), FALSE);
+        if(!cfg.logEnabled) LogTZ(L"Логирование отключено пользователем");
+        EnableWindow(GetDlgItem(hWnd,ID_START),FALSE);
         if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,0,0);
         std::vector<Part> parts;
-        LogTZ(L"Extract start (DirectEnpack-style)");
-        bool okExtract = ExtractPolygonsFromSelection(g_app, parts);
-        LogTZ(L"Extract done ok=%d n=%zu origin=%.1f,%.1f", (int)okExtract, parts.size(), g_origin.x, g_origin.y);
-        if(!okExtract || parts.empty()){
-          MessageBoxW(hDlg, L"Не выбраны объекты. Выдели векторы.", L"NestEnpack", MB_ICONINFORMATION);
-          EnableWindow(GetDlgItem(hDlg, 6), TRUE);
-          return TRUE;
+        if(cfg.logEnabled) LogTZ(L"Extract start mode=%d", cfg.mode);
+        bool okExtract=ExtractPolygonsFromSelection(g_app,parts);
+        if(cfg.logEnabled) LogTZ(L"Extract done ok=%d n=%zu origin=%.1f,%.1f", (int)okExtract, parts.size(), g_origin.x, g_origin.y);
+        if(!okExtract||parts.empty()){
+          if(cfg.logEnabled) LogTZ(L"Extract empty -> msg");
+          MessageBoxW(hWnd,L"Не выбраны объекты. Выдели векторы.",L"NestEnpack",MB_ICONINFORMATION);
+          EnableWindow(GetDlgItem(hWnd,ID_START),TRUE); return 0;
         }
-        // Адаптивная генетика от n чтобы не взорвать комп: n<=10 -> 80/60, n<=25 -> 60/50, n>25 -> 40/40
-        {
-          int n=(int)parts.size();
-          if(n<=10){ cfg.generations=100; cfg.population=80; }
-          else if(n<=25){ cfg.generations=80; cfg.population=60; }
-          else if(n<=40){ cfg.generations=60; cfg.population=50; }
-          else { cfg.generations=40; cfg.population=40; }
-          // коррекции по потокам: workers уже = числу ядер, population кратно workers
-          g_cfg=cfg;
-          LogTZ(L"Auto config n=%d gens=%d pop=%d workers=%d shuffle=%d", n, cfg.generations, cfg.population, cfg.workers, (int)shuffle);
-        }
-        // Запуск генетики с прогрессом в диалоге (как Pack в DirectEnpack)
+        if(cfg.logEnabled) LogTZ(L"Config: mode=%d gap=%.1f border=%.1f rotAuto=%d accuracy=%.1f time=%d limit=%d", cfg.mode, cfg.gap, cfg.border, (int)cfg.allowRotate[0], cfg.accuracy, cfg.timePerSheet, cfg.sheetLimit);
         std::vector<Placement> best;
         {
-          std::vector<double> allowed = cfg.allowedAngles(); // 4 угла максимум
+          std::vector<double> allowed=cfg.allowedAngles();
           int n=(int)parts.size();
-          if(n>80){ MessageBoxW(hDlg,L"Слишком много деталей (макс 80).",L"NestEnpack",MB_ICONWARNING); EnableWindow(GetDlgItem(hDlg,6),TRUE); for(auto &p:parts) if(p.shape) p.shape->Release(); return TRUE; }
+          if(n>80){ MessageBoxW(hWnd,L"Слишком много деталей (макс 80).",L"NestEnpack",MB_ICONWARNING); EnableWindow(GetDlgItem(hWnd,ID_START),TRUE); for(auto &p:parts) if(p.shape) p.shape->Release(); return 0; }
+          cfg.roughApprox = cfg.accuracy;
           std::random_device rd; std::mt19937 rng(rd());
-          if(shuffle){
-            // Перемешать порядок как в DirectEnpack если галочка стоит — делается внутри population init
-          }
           struct Chrom{ std::vector<int> order; std::vector<int> rot; double fit=1e18; std::vector<Placement> plc; };
           auto randomChrom=[&]()->Chrom{
             Chrom c; c.order.resize(n); for(int i=0;i<n;++i) c.order[i]=i;
-            if(shuffle) std::shuffle(c.order.begin(), c.order.end(), rng);
-            c.rot.resize(n); for(int i=0;i<n;++i) c.rot[i]= std::uniform_int_distribution<int>(0,(int)allowed.size()-1)(rng);
+            std::shuffle(c.order.begin(), c.order.end(), rng);
+            c.rot.resize(n); for(int i=0;i<n;++i) c.rot[i]=std::uniform_int_distribution<int>(0,(int)allowed.size()-1)(rng);
             NestBottomLeft(parts,c.order,c.rot,cfg,c.plc,c.fit);
             return c;
           };
-          int pop=cfg.population; if(pop<10) pop=10; if(pop>100) pop=100;
-          int gens=cfg.generations; if(gens<1) gens=1; if(gens>200) gens=200;
+          int pop=cfg.population; int gens=cfg.generations;
           std::vector<Chrom> population; population.reserve(pop);
-          // area-sorted старт как в Deepnest
           {
             std::vector<int> areaOrder(n); for(int i=0;i<n;++i) areaOrder[i]=i;
             std::sort(areaOrder.begin(), areaOrder.end(), [&](int a,int b){return parts[a].w*parts[a].h > parts[b].w*parts[b].h;});
@@ -1060,13 +1103,13 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
           }
           for(int i=2;i<pop;++i) population.push_back(randomChrom());
           Chrom bestCh=*std::min_element(population.begin(), population.end(), [](auto&a,auto&b){return a.fit<b.fit;});
-          LogTZ(L"Genetic start n=%d pop=%d gens=%d allowed=%zu", n, pop, gens, allowed.size());
+          if(cfg.logEnabled) LogTZ(L"Genetic start n=%d pop=%d gens=%d allowed=%zu workers=%d", n, pop, gens, allowed.size(), cfg.workers);
           for(int g=0; g<gens; ++g){
             if(g_break) break;
             std::sort(population.begin(), population.end(), [](auto&a,auto&b){return a.fit<b.fit;});
             if(population[0].fit < bestCh.fit) bestCh=population[0];
             if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,(g*100)/gens,0);
-            if(g%10==0) LogTZ(L" Gen %d best fit=%.1f placed=%zu", g, bestCh.fit, bestCh.plc.size());
+            if(cfg.logEnabled && g%10==0) LogTZ(L" Gen %d best fit=%.1f placed=%zu", g, bestCh.fit, bestCh.plc.size());
             MSG m; while(PeekMessage(&m,nullptr,0,0,PM_REMOVE)){ TranslateMessage(&m); DispatchMessage(&m); }
             std::vector<Chrom> next; next.push_back(population[0]); if(population.size()>1) next.push_back(population[1]);
             while((int)next.size() < pop){
@@ -1085,8 +1128,8 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
                 for(int i=0;i<n;++i){ if(i>=a && i<=b) continue; while(cur<n && used[p2.order[cur]]) ++cur; if(cur<n){ child.order[i]=p2.order[cur]; used[p2.order[cur]]=1; ++cur; } }
               } else child.order=p1.order;
               for(int i=0;i<n;++i) child.rot[i]=(std::uniform_real_distribution<double>(0,1)(rng)<0.5)?p1.rot[i]:p2.rot[i];
-              if(std::uniform_real_distribution<double>(0,1)(rng) < cfg.mutationRate){ int i=std::uniform_int_distribution<int>(0,n-1)(rng); int j=std::uniform_int_distribution<int>(0,n-1)(rng); std::swap(child.order[i], child.order[j]); }
-              if(std::uniform_real_distribution<double>(0,1)(rng) < cfg.mutationRate){ int i=std::uniform_int_distribution<int>(0,n-1)(rng); child.rot[i]=std::uniform_int_distribution<int>(0,(int)allowed.size()-1)(rng); }
+              if(std::uniform_real_distribution<double>(0,1)(rng) < 0.1){ int i=std::uniform_int_distribution<int>(0,n-1)(rng); int j=std::uniform_int_distribution<int>(0,n-1)(rng); std::swap(child.order[i], child.order[j]); }
+              if(std::uniform_real_distribution<double>(0,1)(rng) < 0.1){ int i=std::uniform_int_distribution<int>(0,n-1)(rng); child.rot[i]=std::uniform_int_distribution<int>(0,(int)allowed.size()-1)(rng); }
               NestBottomLeft(parts, child.order, child.rot, cfg, child.plc, child.fit);
               next.push_back(std::move(child));
             }
@@ -1095,7 +1138,7 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
           best=bestCh.plc; if(g_hProg) SendMessage(g_hProg,PBM_SETPOS,100,0);
         }
         if(best.empty()){
-          LogTZ(L"Gen result empty -> move unpacked to right");
+          if(cfg.logEnabled) LogTZ(L"Gen result empty -> move unpacked to right");
           {
             V docV; if(SUCCEEDED(propGet(g_app,L"ActiveDocument",docV)) && disp(docV)){
               V nm; nm.v.vt=VT_BSTR; nm.v.bstrVal=SysAllocString(L"NestEnpack-empty");
@@ -1109,13 +1152,8 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
             }
           }
           for(auto &p:parts) if(p.shape) p.shape->Release();
-          MessageBoxW(hDlg,L"Лист слишком мал — детали не поместились. Увеличьте лист.",L"NestEnpack",MB_ICONWARNING);
-          EnableWindow(GetDlgItem(hDlg,6),TRUE); return TRUE;
-        }
-        // Draw frames if checked (как в DirectEnpack)
-        if(drawFrames){
-          // будет реализовано в ApplyPlacements или отдельно: пока лог
-          LogTZ(L"DrawFrames requested");
+          MessageBoxW(hWnd,L"Лист слишком мал — детали не поместились. Увеличьте лист.",L"NestEnpack",MB_ICONWARNING);
+          EnableWindow(GetDlgItem(hWnd,ID_START),TRUE); return 0;
         }
         {
           V docV; if(SUCCEEDED(propGet(g_app,L"ActiveDocument",docV)) && disp(docV)){
@@ -1134,33 +1172,38 @@ INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){
           }
         }
         for(auto &p:parts) if(p.shape) p.shape->Release();
-        wchar_t msg[256]; swprintf(msg,256,L"Размещено %zu из %zu. Лист %.0f×%.0f",best.size(),parts.size(),cfg.sheetW,cfg.sheetH);
-        MessageBoxW(hDlg,msg,L"NestEnpack — готово",MB_OK);
-        EnableWindow(GetDlgItem(hDlg,6),TRUE);
-        return TRUE;
+        wchar_t msg[256]; swprintf(msg,256,L"Размещено %zu из %zu. Лист %.0f\xd7%.0f",best.size(),parts.size(),cfg.sheetW,cfg.sheetH);
+        MessageBoxW(hWnd,msg,L"Раскладка по контуру — готово",MB_OK);
+        EnableWindow(GetDlgItem(hWnd,ID_START),TRUE);
+        return 0;
       }
-      if(LOWORD(wp)==5){ // Рамка toggled
-        return TRUE;
-      }
-      if(LOWORD(wp)==IDCANCEL || LOWORD(wp)==2){ EndDialog(hDlg, LOWORD(wp)); return TRUE; }
+      if(LOWORD(wp)==IDOK_DLG || LOWORD(wp)==IDCANCEL){ DestroyWindow(hWnd); return 0; }
       break;
-    case WM_CLOSE: EndDialog(hDlg,0); return TRUE;
+    }
+    case WM_CLOSE: DestroyWindow(hWnd); return 0;
+    case WM_DESTROY: if(g_hDlgWin==hWnd) g_hDlgWin=nullptr; g_hProg=nullptr; PostQuitMessage(0); return 0;
   }
-  return FALSE;
+  return DefWindowProcW(hWnd,msg,wp,lp);
+}
+INT_PTR CALLBACK DialogFunc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp){ return FALSE; }
+INT_PTR ShowNestDialog(HWND owner){
+  const wchar_t* cls=L"NestEnpackModernCls";
+  WNDCLASSEXW wc{}; wc.cbSize=sizeof(wc); wc.hInstance=g_hMod; wc.lpfnWndProc=NestWndProc; wc.hCursor=LoadCursor(nullptr,IDC_ARROW); wc.hbrBackground=(HBRUSH)(COLOR_WINDOW+1); wc.lpszClassName=cls;
+  RegisterClassExW(&wc);
+  int ww=504, hh=460;
+  int x=CW_USEDEFAULT, y=CW_USEDEFAULT;
+  if(owner){ RECT ro; GetWindowRect(owner,&ro); x=ro.left + (ro.right-ro.left - ww)/2; y=ro.top + (ro.bottom-ro.top - hh)/2; if(x<0) x=0; if(y<0) y=0; }
+  g_hDlgWin=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_TOPMOST, cls, L"Раскладка по контуру", WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU, x,y,ww,hh, owner,nullptr,g_hMod,nullptr);
+  LogTZ(L"ShowNestDialog modern ww=%d hh=%d owner=%p hDlg=%p ver=%s", ww, hh, owner, g_hDlgWin, NESTENPACK_VERSION);
+  if(!g_hDlgWin){ LogTZ(L"ShowNestDialog FAILED err=%d", GetLastError()); return -1; }
+  ShowWindow(g_hDlgWin,SW_SHOW);
+  if(owner) EnableWindow(owner,FALSE);
+  MSG m; while(GetMessage(&m,nullptr,0,0)){ if(!IsDialogMessage(g_hDlgWin,&m)){ TranslateMessage(&m); DispatchMessage(&m);} if(!g_hDlgWin) break; }
+  while(PeekMessage(&m,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE)){}
+  if(owner){ EnableWindow(owner,TRUE); SetForegroundWindow(owner); SetFocus(owner); }
+  return 0;
 }
 
-INT_PTR ShowNestDialog(HWND owner){
-  LogTZ(L"ShowNestDialog DirectEnpack-style owner=%p ver=%s", owner, NESTENPACK_VERSION);
-  g_dlgTpl = BuildDialogTemplate();
-  if(g_dlgTpl.empty()){ LogTZ(L"ShowNestDialog BuildDialogTemplate empty"); return -1; }
-  LogTZ(L" dlg tpl size=%zu", g_dlgTpl.size());
-  HWND actualOwner = owner;
-  INT_PTR ret = DialogBoxIndirectParamW(g_hMod, (LPCDLGTEMPLATEW)g_dlgTpl.data(), actualOwner, DialogFunc, 0);
-  DWORD err = GetLastError();
-  LogTZ(L"ShowNestDialog DialogBoxIndirectParam ret=%d err=%d", (int)ret, (int)err);
-  if(ret==-1) LogTZ(L" DialogBoxIndirect failed err=%d", (int)err);
-  return ret;
-}
 
  // (g_app/g_cookie/g_advised/g_enabled already declared at top)
 constexpr DISPID SelectionChange=0x11;

@@ -1335,7 +1335,7 @@ ITypeCompVMT               dd QueryInterface,\
 TranslateOffset            dd 32,0,16,32,48,16
 strGraphic                 OLEstr '~graphic~'
 strSmartDepart             OLEstr 'SmartDepart'
-errCPUNotSupported         du 'пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ пїЅпїЅ пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ. пїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅпїЅ SSE 4.1 пїЅ popcnt.',0
+errCPUNotSupported         du 'Процессор не поддерживается. Требуется SSE 4.1 и popcnt.',0
 params                     ELEMDESC 0,VT_R8
 funcdesc                   FUNCDESC 0,0,params,FUNC_DISPATCH,0,CC_STDCALL
 

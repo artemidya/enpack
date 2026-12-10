@@ -27,7 +27,7 @@
 #include "clipper2/clipper.minkowski.h"
 #include "clipper2/clipper.offset.h"
 
-#define NESTENPACK_VERSION L"2025.12.10-v5 Раскладка по контуру + NFP"
+#define NESTENPACK_VERSION L"2025.12.10-v5.1 ровное меню + фикс масштаба"
 // Логгер в C:\\TZ как попросил пользователь + фолбэк в C:\\Temp
 #include <cstdarg>
 #include <ctime>
@@ -509,10 +509,20 @@ bool ExtractPolygonsFromSelection(IDispatch* app, std::vector<Part>& out){
     pt.w=w; pt.h=h; pt.origX=x; pt.origY=y;
     Path64 truePoly; if(TryExtractTruePoly(sh, truePoly) && truePoly.size()>=3){ 
       Rect64 rc0=GetBounds(truePoly);
-      // нормализуем к 0,0 чтобы NestBottomLeft работал с локальными координатами (как в Deepnest)
       for(auto &ppt: truePoly){ ppt.x-=rc0.left; ppt.y-=rc0.top; }
-      pt.poly=truePoly; Rect64 rc=GetBounds(truePoly); pt.w=(rc.right-rc.left)/1000.0; pt.h=(rc.bottom-rc.top)/1000.0; 
-      LogTZ(L" Part %d: truePoly sz=%zu w=%.1f h=%.1f orig %.1f,%.1f normed %d,%d", pt.idx, pt.poly.size(), pt.w, pt.h, pt.origX, pt.origY, (int)rc0.left, (int)rc0.top); }
+      Rect64 rc=GetBounds(truePoly); double wPoly=(rc.right-rc.left)/1000.0; double hPoly=(rc.bottom-rc.top)/1000.0;
+      // Коррекция масштаба: кривая бывает в других единицах (внутренние Corel), сравниваем с SizeWidth/Height
+      if(wPoly>1e-6 && hPoly>1e-6){
+        double sx = w / wPoly; double sy = h / hPoly; double s = (sx+sy)*0.5;
+        if(s < 0.7 || s > 1.3){
+          // масштаб сильно отличается - перекалибруем полигон к реальным mm
+          for(auto &ppt: truePoly){ ppt.x = (int64_t) llround(ppt.x * s); ppt.y = (int64_t) llround(ppt.y * s); }
+          rc=GetBounds(truePoly); wPoly=(rc.right-rc.left)/1000.0; hPoly=(rc.bottom-rc.top)/1000.0;
+          LogTZ(L" Part %d: rescale s=%.3f wPoly %.1f->%.1f hPoly %.1f->%.1f", pt.idx, s, (rc.right-rc.left)/1000.0/s, wPoly, (rc.bottom-rc.top)/1000.0/s, hPoly);
+        }
+      }
+      pt.poly=truePoly; pt.w=wPoly; pt.h=hPoly;
+      LogTZ(L" Part %d: truePoly sz=%zu w=%.1f h=%.1f orig %.1f,%.1f normed %d,%d phys w/h=%.1f/%.1f", pt.idx, pt.poly.size(), pt.w, pt.h, pt.origX, pt.origY, (int)rc0.left, (int)rc0.top, w, h); }
     else { int64_t iw=(int64_t)(w*1000), ih=(int64_t)(h*1000); if(iw<1000) iw=1000; if(ih<1000) ih=1000; pt.poly = Path64{ Point64((int64_t)0,(int64_t)0), Point64(iw,(int64_t)0), Point64(iw,ih), Point64((int64_t)0,ih) }; LogTZ(L" Part %d: bbox fallback w=%.1f h=%.1f orig %.1f,%.1f sz=%zu", pt.idx, pt.w, pt.h, pt.origX, pt.origY, pt.poly.size()); }
     out.push_back(pt);
   }
@@ -932,26 +942,26 @@ bool g_drawFrames=false;
 // Современное окно как в примере - используем CreateWindow а не DLGTEMPLATEEX
 LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
   switch(msg){
-    case WM_CREATE: {
+        case WM_CREATE: {
       LogTZ(L"WM_CREATE modern dlg ver=%s sheet %.0fx%.0f gap=%.1f border=%.1f", NESTENPACK_VERSION, g_cfg.sheetW, g_cfg.sheetH, g_cfg.gap, g_cfg.border);
+      // Аккуратные шрифты - все Segoe UI, выровнено по сетке 8px как в примере
       HFONT hFont = CreateFontW(-13,0,0,0,400,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
       if(!hFont) hFont=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
       HFONT hBold = CreateFontW(-13,0,0,0,600,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
       HFONT hSmall = CreateFontW(-11,0,0,0,400,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-      HFONT hTitle = CreateFontW(-15,0,0,0,600,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+      HFONT hTitle = CreateFontW(-16,0,0,0,700,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
       auto lab=[&](int x,int y,int w,int h,const wchar_t* t, HFONT f, DWORD style=SS_LEFT){
         HWND c=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|style,x,y,w,h,hWnd,nullptr,g_hMod,nullptr);
         if(f) SendMessage(c,WM_SETFONT,(WPARAM)f,TRUE);
         return c;
       };
       auto edt=[&](int id,int x,int y,int w,int h,const wchar_t* t){
-        HWND c=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",t,WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_NUMBER,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
+        HWND c=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",t,WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|ES_CENTER|ES_NUMBER,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
         if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE);
-        if(c) SendMessage(c, EM_SETCUEBANNER, TRUE, (LPARAM)L"");
         return c;
       };
       auto rad=[&](int id,int x,int y,int w,int h,const wchar_t* t,bool checked){
-        HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON|WS_TABSTOP,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
+        HWND c=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON|WS_TABSTOP|WS_GROUP,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
         if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE);
         if(checked) SendMessage(c,BM_SETCHECK,BST_CHECKED,0);
         return c;
@@ -967,61 +977,67 @@ LRESULT CALLBACK NestWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp){
         return c;
       };
       auto cmb=[&](int id,int x,int y,int w,int h){
-        HWND c=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
+        HWND c=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,x,y,w,h,hWnd,(HMENU)(uintptr_t)id,g_hMod,nullptr);
         if(hFont) SendMessage(c,WM_SETFONT,(WPARAM)hFont,TRUE);
         return c;
       };
-      lab(12,8,320,18,L"Раскладка по контуру", hTitle);
-      lab(440,8,16,16,L"?", hSmall, SS_CENTER);
-      grp(12,36,480,56,L"  Режим раскладки  ");
-      rad(IDC_MODE_ARBITRARY,20,56,180,16,L"Произвольные формы", g_cfg.mode==0);
-      rad(IDC_MODE_BOXES,220,56,180,16,L"Сцепляемые коробки", g_cfg.mode==1);
-      grp(12,102,480,76,L"  Настройки листа  ");
-      lab(20,124,110,18,L"Ширина листа", hFont);
-      edt(IDC_W,130,122,90,22,std::to_wstring((int)g_cfg.sheetW).c_str());
-      lab(230,124,24,18,L"mm", hSmall);
-      lab(270,124,110,18,L"Высота листа", hFont);
-      edt(IDC_H,380,122,90,22,std::to_wstring((int)g_cfg.sheetH).c_str());
-      lab(478,124,24,18,L"mm", hSmall);
-      lab(20,152,80,18,L"Зазор", hFont);
-      edt(IDC_GAP,130,150,90,22,std::to_wstring((int)g_cfg.gap).c_str());
-      lab(230,152,24,18,L"mm", hSmall);
-      lab(270,152,110,18,L"Отступ от края", hFont);
-      edt(IDC_BORDER,380,150,90,22,std::to_wstring((int)g_cfg.border).c_str());
-      lab(478,152,24,18,L"mm", hSmall);
-      grp(12,188,480,76,L"  Настройки оптимизации  ");
-      lab(20,210,80,18,L"Поворот", hFont);
-      HWND hCmb = cmb(IDC_ROT_COMBO,110,208,130,100);
+      // Ровная сетка: окно 504x460, отступы 12, группы 480 шириной
+      lab(12,10,320,18,L"Раскладка по контуру", hTitle);
+      lab(460,10,24,16,L"?", hSmall, SS_CENTER);
+      // Группа 1: Режим - высота 56, внутри контролы по центру
+      grp(12,36,480,52,L"  Режим раскладки  ");
+      rad(IDC_MODE_ARBITRARY,20,56,200,16,L"Произвольные формы", g_cfg.mode==0);
+      rad(IDC_MODE_BOXES,260,56,200,16,L"Сцепляемые коробки", g_cfg.mode==1);
+      // Группа 2: Лист - 2 ряда по 28px, выровнено
+      grp(12,98,480,78,L"  Настройки листа  ");
+      // ряд 1
+      lab(20,120,100,16,L"Ширина листа", hFont);
+      edt(IDC_W,130,118,90,22,std::to_wstring((int)g_cfg.sheetW).c_str());
+      lab(228,120,22,16,L"mm", hSmall);
+      lab(270,120,100,16,L"Высота листа", hFont);
+      edt(IDC_H,380,118,90,22,std::to_wstring((int)g_cfg.sheetH).c_str());
+      lab(478,120,22,16,L"mm", hSmall);
+      // ряд 2
+      lab(20,148,100,16,L"Зазор", hFont);
+      edt(IDC_GAP,130,146,90,22,std::to_wstring((int)g_cfg.gap).c_str());
+      lab(228,148,22,16,L"mm", hSmall);
+      lab(270,148,100,16,L"Отступ от края", hFont);
+      edt(IDC_BORDER,380,146,90,22,std::to_wstring((int)g_cfg.border).c_str());
+      lab(478,148,22,16,L"mm", hSmall);
+      // Группа 3: Оптимизация - 2 ряда
+      grp(12,186,480,78,L"  Настройки оптимизации  ");
+      lab(20,208,100,16,L"Поворот", hFont);
+      HWND hCmb = cmb(IDC_ROT_COMBO,130,206,130,100);
       SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"Автоматически");
-      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"0\xb0");
-      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"90\xb0");
-      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"180\xb0");
-      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"270\xb0");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"0°");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"90°");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"180°");
+      SendMessage(hCmb, CB_ADDSTRING, 0, (LPARAM)L"270°");
       SendMessage(hCmb, CB_SETCURSEL, 0, 0);
-      lab(270,210,110,18,L"Точность контура", hFont);
-      edt(IDC_ACCURACY,380,208,90,22,L"0.5");
+      lab(270,208,100,16,L"Точность контура", hFont);
+      edt(IDC_ACCURACY,380,206,90,22,L"0.5");
       { wchar_t b[16]; swprintf(b,16,L"%.1f", g_cfg.accuracy); SetDlgItemTextW(hWnd, IDC_ACCURACY, b); }
-      lab(478,210,24,18,L"mm", hSmall);
-      lab(20,238,110,18,L"Время на лист", hFont);
-      edt(IDC_TIME,130,236,90,22,L"5");
+      lab(478,208,22,16,L"mm", hSmall);
+      lab(20,236,100,16,L"Время на лист", hFont);
+      edt(IDC_TIME,130,234,90,22,L"5");
       { wchar_t b[16]; swprintf(b,16,L"%d", g_cfg.timePerSheet); SetDlgItemTextW(hWnd, IDC_TIME, b); }
-      lab(230,238,16,18,L"s", hSmall);
-      lab(270,238,100,18,L"Лимит листов", hFont);
-      edt(IDC_LIMIT,380,236,90,22,L"8");
+      lab(228,236,12,16,L"s", hSmall);
+      lab(270,236,100,16,L"Лимит листов", hFont);
+      edt(IDC_LIMIT,380,234,90,22,L"8");
       { wchar_t b[16]; swprintf(b,16,L"%d", g_cfg.sheetLimit); SetDlgItemTextW(hWnd, IDC_LIMIT, b); }
-      lab(478,238,36,18,L"sheets", hSmall);
+      lab(478,236,36,16,L"sheets", hSmall);
       lab(12,272,480,28,L"Режим коробок раскладывает замкнутые внешние контуры. Внутренние линии сгиба и отверстия игнорируются.", hSmall, SS_LEFT);
       g_hProg=CreateWindowExW(0,PROGRESS_CLASSW,L"",WS_CHILD|WS_VISIBLE|PBS_SMOOTH,12,304,480,10,hWnd,(HMENU)IDC_PROGRESS,g_hMod,nullptr);
       if(g_hProg) SendMessage(g_hProg,PBM_SETRANGE,0,MAKELPARAM(0,100));
-      HWND hBtn = CreateWindowExW(0,L"BUTTON",L"Начать раскладку",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON|BS_FLAT,12,320,480,36,hWnd,(HMENU)ID_START,g_hMod,nullptr);
+      HWND hBtn = CreateWindowExW(0,L"BUTTON",L"Начать раскладку",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,12,320,480,36,hWnd,(HMENU)ID_START,g_hMod,nullptr);
       HFONT hBtnFont = CreateFontW(-14,0,0,0,600,0,0,0,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
       SendMessage(hBtn,WM_SETFONT,(WPARAM)hBtnFont,TRUE);
-      chk(IDC_LOG,12,368,240,16,L"Записывать журнал отладки");
+      chk(IDC_LOG,12,368,260,16,L"Записывать журнал отладки");
       CheckDlgButton(hWnd, IDC_LOG, g_cfg.logEnabled?BST_CHECKED:BST_UNCHECKED);
-      lab(12,390,480,14,L"Журнал: C:\\TZ\\NestEnpack.log", hSmall);
+      lab(12,390,480,14,L"Журнал: C:/TZ/NestEnpack.log", hSmall);
       return 0;
     }
-    case WM_CTLCOLORSTATIC: {
+case WM_CTLCOLORSTATIC: {
       HDC hdc=(HDC)wp;
       SetBkMode(hdc, TRANSPARENT);
       SetTextColor(hdc, RGB(30,30,30));
